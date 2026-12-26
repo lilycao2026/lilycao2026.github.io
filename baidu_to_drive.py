@@ -1,0 +1,215 @@
+"""百度网盘文件夹 -> 按顺序拼好 -> Google Drive。在 Colab 里运行，不经过手机。"""
+import json, os, re, shutil, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import requests
+import video_joiner as vj
+
+API = "https://pan.baidu.com/rest/2.0/xpan/"
+OAUTH = "https://openapi.baidu.com/oauth/2.0/"
+UA = {"User-Agent": "pan.baidu.com"}
+START = "/我的资源"
+WORK = Path("/content/搬运中")
+OUT = Path("/content/drive/MyDrive/百度搬来")
+SAVED = Path("/content/drive/MyDrive/百度搬来/百度登录.json")
+APP, TOKEN = {}, ""
+
+
+class Stop(Exception):
+    pass
+
+
+def app_key():
+    if not APP:
+        import importlib.util
+        src = Path(importlib.util.find_spec("bypy").origin).with_name("const.py").read_text(encoding="utf-8")
+        for name, var in (("client_id", "ApiKey"), ("client_secret", "SecretKey")):
+            APP[name] = re.search(rf"^{var} = .*else '(\w+)'", src, re.M)[1]
+    return APP
+
+
+def oauth(**k):
+    return requests.get(OAUTH + "token", params={**k, **app_key()}, timeout=30).json()
+
+
+def get(path, **k):
+    for n in range(6):
+        r = requests.get(API + path, params={**k, "access_token": TOKEN}, headers=UA, timeout=40).json()
+        if r.get("errno") == 31034:  # 太频繁，等一下
+            time.sleep(5 * (n + 1))
+            continue
+        if r.get("errno"):
+            raise Stop(f"百度返回错误，请截图发给 Claude：{r}")
+        return r
+    raise Stop("百度说访问太频繁，过几分钟再运行")
+
+
+def login():
+    global TOKEN
+    OUT.mkdir(parents=True, exist_ok=True)
+    if SAVED.exists():
+        t = oauth(grant_type="refresh_token", refresh_token=json.loads(SAVED.read_text())["refresh_token"])
+        if "access_token" in t:
+            SAVED.write_text(json.dumps(t))
+            TOKEN = t["access_token"]
+            return
+    print("打开这个网址，用短信登录百度，同意后复制那串授权码：\n")
+    print(f"{OAUTH}authorize?client_id={app_key()['client_id']}&response_type=code&redirect_uri=oob&scope=basic+netdisk\n")
+    t = oauth(grant_type="authorization_code", code=input("把授权码贴在这里，回车：").strip(), redirect_uri="oob")
+    if "access_token" not in t:
+        raise Stop(f"授权码不对或过期了，请重新运行。{t.get('error_description', '')}")
+    SAVED.write_text(json.dumps(t))
+    TOKEN = t["access_token"]
+
+
+def ls(d):
+    out = []
+    while True:
+        page = get("file", method="list", dir=d, start=len(out), limit=1000, order="name")["list"]
+        out += page
+        if len(page) < 1000:
+            return out
+
+
+def folders():
+    return sorted((i for i in ls(START) if i["isdir"]), key=lambda i: -i["server_mtime"])
+
+
+def show():
+    print(f"\n✅ 百度已连接。「{START.strip('/')}」里的文件夹：")
+    for i in folders():
+        print("  ", i["server_filename"])
+
+
+def pick(word):
+    word = word.strip()
+    if not word:
+        raise Stop("请先填编号或名字")
+    names = folders()
+    if word.isdigit():  # 45 只匹配开头编号，不会误中 145 或 "45集"
+        hit = [i for i in names if re.match(rf"0*{int(word)}(?!\d)", i["server_filename"])]
+    else:
+        hit = [i for i in names if i["server_filename"] == word] or [i for i in names if word in i["server_filename"]]
+    if len(hit) != 1:
+        raise Stop("没找到，请先在百度 App 里点「保存」存到「我的资源」" if not hit else
+                   "找到好几个，请填完整名字：\n  " + "\n  ".join(i["server_filename"] for i in hit))
+    return hit[0]
+
+
+def groups(d):
+    """每个直接放着视频的文件夹算一组。"""
+    items = ls(d)
+    vids = [i for i in items if not i["isdir"] and Path(i["server_filename"]).suffix.lower() in vj.VIDEO_EXT]
+    found = [(d, vids)] if vids else []
+    for i in items:
+        if i["isdir"]:
+            found += groups(i["path"])
+    return found
+
+
+def links(files):
+    out = {}
+    for n in range(0, len(files), 100):
+        ids = json.dumps([f["fs_id"] for f in files[n:n + 100]])
+        for m in get("multimedia", method="filemetas", fsids=ids, dlink=1)["list"]:
+            out[m["fs_id"]] = m["dlink"]
+    return out
+
+
+def fetch(url, dest, size):
+    if dest.exists() and dest.stat().st_size == size:
+        return
+    part, err = dest.with_name(dest.name + ".part"), ""
+    for n in range(8):
+        have = part.stat().st_size if part.exists() else 0
+        if have > size:
+            part.unlink()
+            have = 0
+        try:
+            if have < size:
+                with requests.get(url, params={"access_token": TOKEN}, headers={**UA, "Range": f"bytes={have}-"},
+                                  stream=True, timeout=(20, 60)) as r:
+                    if r.status_code not in (200, 206):
+                        raise OSError(f"百度返回 {r.status_code}")
+                    with open(part, "ab" if r.status_code == 206 else "wb") as o:
+                        for c in r.iter_content(1 << 20):
+                            o.write(c)
+            if part.stat().st_size == size:
+                os.replace(part, dest)
+                return
+            err = "大小不对"
+        except (requests.RequestException, OSError) as e:
+            # 不打印网址，里面带登录信息
+            err = str(e) if type(e) is OSError else type(e).__name__
+        time.sleep(min(30, 2 ** n))
+    raise Stop(f"{dest.name} 下载失败（{err}）。再运行一次会接着下")
+
+
+def download(files, folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    url, total = links(files), sum(f["size"] for f in files)
+    lost = [f["server_filename"] for f in files if f["fs_id"] not in url]
+    if lost:
+        raise Stop(f"百度没给下载地址：{lost[:5]}")
+    if shutil.disk_usage(folder).free < total * 2.5:
+        raise Stop("云端空间不够装这部剧")
+    t0, done, bad = time.time(), 0, []
+    with ThreadPoolExecutor(4) as ex:
+        jobs = [(f, ex.submit(fetch, url[f["fs_id"]], folder / f["server_filename"], f["size"])) for f in files]
+        for n, (f, j) in enumerate(jobs, 1):
+            try:
+                j.result()
+                done += f["size"]
+            except Stop as e:
+                bad.append(str(e))
+            print(f"\r  下载 {n}/{len(files)}  {done / 1e6:.0f}/{total / 1e6:.0f} MB  "
+                  f"{done / 1e6 / max(1, time.time() - t0):.1f} MB/秒", end="", flush=True)
+    print()
+    if bad:
+        raise Stop("\n".join(bad[:5]))
+
+
+def to_drive(src, dest):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".复制中")
+    shutil.copyfile(src, tmp)
+    if tmp.stat().st_size != src.stat().st_size:
+        raise Stop("存到 Drive 时不完整，可能是 Drive 空间不够")
+    os.replace(tmp, dest)
+
+
+def move(word, join=True):
+    top, t0 = pick(word), time.time()
+    found = groups(top["path"])
+    if not found:
+        raise Stop("这个文件夹里没有视频")
+    saved = []
+    for d, files in found:
+        rel = d[len(top["path"]):].strip("/")
+        name = " ".join([top["server_filename"], *rel.split("/")]).strip()
+        dest = OUT / f"{name}.mp4" if join else OUT / name
+        print(f"\n▶ {name}：{len(files)} 个视频，{sum(f['size'] for f in files) / 1e6:.0f} MB")
+        if join and dest.exists():
+            print("  Drive 里已经有了，跳过")
+            saved.append(dest)
+            continue
+        folder = WORK / name
+        download(files, folder)
+        clips = vj.list_clips(folder)
+        clips = [c for c in clips if c.name in {f["server_filename"] for f in files}]
+        gap = vj.gap_warning(clips)
+        if join:
+            print(f"  顺序：{clips[0].name} → {clips[-1].name}" + (f"\n  ⚠ {gap}" if gap else ""))
+            draft = WORK / f"{name}.mp4"
+            print(f"  拼好了，全长 {vj.hms(vj.merge(clips, draft))}，正在存进 Drive")
+            to_drive(draft, dest)
+            draft.unlink()
+        else:
+            for c in clips:
+                to_drive(c, dest / c.name)
+        shutil.rmtree(folder)
+        saved.append(dest)
+    print(f"\n✅ 完成，用时 {(time.time() - t0) / 60:.1f} 分钟。在 Drive 的「百度搬来」文件夹：")
+    for s in saved:
+        print("  ", s.name)
+    return saved

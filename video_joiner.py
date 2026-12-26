@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""把每个文件夹里的小视频按顺序拼成一个长视频，并上传到 YouTube。
+
+用法:
+  python video_joiner.py            全流程: (可选)百度下载 -> 拼接 -> 上传
+  python video_joiner.py plan       只看拼接顺序，不做任何事
+  python video_joiner.py merge      只拼接，不上传
+  python video_joiner.py upload     只上传已经拼好的
+  python video_joiner.py download   只从百度网盘下载
+"""
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from fractions import Fraction
+from pathlib import Path
+
+VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".flv", ".wmv", ".ts",
+             ".m2ts", ".mts", ".webm", ".mpg", ".mpeg", ".3gp", ".rmvb", ".rm", ".vob"}
+PARTIAL_EXT = {".downloading", ".part", ".crdownload", ".tmp", ".download"}
+DEFAULTS = {
+    "input_dir": "素材",
+    "output_dir": "成品",
+    "baidu_auto_download": False,
+    "baidu_remote_dir": "/",
+    "privacy": "private",
+    "category_id": "22",
+    "made_for_kids": False,
+    "tags": [],
+    "description": "",
+    "delete_merged_after_upload": False,
+}
+YT_MAX_SECONDS = 12 * 3600
+YT_MAX_BYTES = 256 * 1000 ** 3
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+
+
+class JobError(Exception):
+    """一个文件夹处理失败；其他文件夹继续。"""
+
+
+class StopUploads(Exception):
+    """今天的额度用完等情况；没必要再试其他视频。"""
+
+
+# ---------- 工具 ----------
+
+def find_tools():
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        try:
+            import static_ffmpeg
+            print("没有找到 ffmpeg，正在自动下载（只需一次）...")
+            static_ffmpeg.add_paths()
+        except Exception as e:
+            print(f"自动下载 ffmpeg 失败: {e}")
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        sys.exit("需要 ffmpeg。Mac: brew install ffmpeg    Windows: winget install Gyan.FFmpeg\n"
+                 "装好后重新打开窗口再运行。")
+
+
+def run(cmd):
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, encoding="utf-8", errors="replace")
+
+
+def ffmpeg(args):
+    r = run(["ffmpeg", "-hide_banner", "-nostats", "-loglevel", "error", "-y", *args])
+    if r.returncode:
+        raise JobError("ffmpeg 出错: " + r.stderr.strip()[-800:])
+
+
+def write_json(path, data):
+    tmp = path.with_name(path.name + ".new")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def hms(seconds):
+    s = int(round(seconds))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+# ---------- 排序 ----------
+
+CN = {c: i for i, c in enumerate("零一二三四五六七八九")} | {"两": 2, "〇": 0}
+
+
+def cn_number(text):
+    """一 -> 1, 十二 -> 12, 二十 -> 20, 一百零三 -> 103"""
+    total, cur = 0, 0
+    for ch in text:
+        if ch in CN:
+            cur = CN[ch]
+        else:
+            total += (cur or 1) * {"十": 10, "百": 100}[ch]
+            cur = 0
+    return total + cur
+
+
+def natural_key(name):
+    # 只转换 "第十二集" 这类明确的编号，不动普通文字里的 "一"
+    name = re.sub(r"第([零〇一二两三四五六七八九十百]+)", lambda m: f"第{cn_number(m[1])}", name)
+    return [(0, int(p), "") if p.isdecimal() else (1, 0, p.lower())
+            for p in re.split(r"(\d+)", name) if p]
+
+
+def list_clips(folder):
+    files = [f for f in folder.iterdir() if f.is_file() and not f.name.startswith(".")]
+    partial = [f.name for f in files if f.suffix.lower() in PARTIAL_EXT]
+    if partial:
+        raise JobError(f"还有文件没下载完: {partial[0]}，下载完再运行")
+    clips = {f.name: f for f in files if f.suffix.lower() in VIDEO_EXT}
+    order = folder / "order.txt"
+    if order.exists():
+        names = [l.strip() for l in order.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+        missing = [n for n in names if n not in clips]
+        extra = [n for n in clips if n not in names]
+        if missing or extra or len(set(names)) != len(names):
+            raise JobError(f"order.txt 和视频文件对不上。找不到: {missing}  没列出: {extra}")
+        return [clips[n] for n in names]
+    return sorted(clips.values(), key=lambda f: natural_key(f.stem))
+
+
+def gap_warning(clips):
+    """文件名只有一处数字在变时，检查是否缺号。"""
+    keys = [natural_key(c.stem) for c in clips]
+    if len({len(k) for k in keys}) != 1:
+        return None
+    varying = [col for col in zip(*keys) if len(set(col)) > 1]
+    if len(varying) != 1 or any(p[0] != 0 for p in varying[0]):
+        return None
+    nums = {p[1] for p in varying[0]}
+    if max(nums) - min(nums) > 5 * len(nums):  # 是日期/时间戳之类，不是编号
+        return None
+    missing = sorted(set(range(min(nums), max(nums) + 1)) - nums)
+    return f"编号好像缺了: {missing[:10]}" if missing else None
+
+
+# ---------- 拼接 ----------
+
+def probe(path):
+    r = run(["ffprobe", "-v", "error", "-show_streams", "-show_format",
+             "-show_data_hash", "md5", "-of", "json", str(path)])
+    if r.returncode:
+        raise JobError(f"视频损坏或没下载完整: {path.name}  ({r.stderr.strip()[-200:]})")
+    data = json.loads(r.stdout)
+    streams = data.get("streams", [])
+    v = next((s for s in streams if s["codec_type"] == "video"
+              and not s.get("disposition", {}).get("attached_pic")), None)
+    a = next((s for s in streams if s["codec_type"] == "audio"), None)
+    if not v:
+        raise JobError(f"文件里没有画面: {path.name}")
+    duration = float(data["format"].get("duration") or v.get("duration") or 0)
+    if duration <= 0:
+        raise JobError(f"读不出时长，文件可能损坏: {path.name}")
+    rotation = next((int(d["rotation"]) for d in v.get("side_data_list", []) if "rotation" in d), 0)
+    try:
+        fps = Fraction(v.get("avg_frame_rate") or "0")
+    except ZeroDivisionError:
+        fps = Fraction(0)
+    w, h = v["width"], v["height"]
+    try:
+        sar = Fraction((v.get("sample_aspect_ratio") or "1:1").replace(":", "/")) or Fraction(1)
+    except ZeroDivisionError:
+        sar = Fraction(1)
+    w = round(w * sar)
+    if rotation % 180:
+        w, h = h, w
+    v_sig = [v.get(k) for k in ("index", "codec_name", "profile", "width", "height", "pix_fmt",
+                                "sample_aspect_ratio", "time_base", "color_transfer", "extradata_hash")]
+    a_sig = [a.get(k) for k in ("index", "codec_name", "profile", "sample_rate", "channels",
+                                "time_base", "extradata_hash")] if a else None
+    return {"path": path, "duration": duration, "start": float(data["format"].get("start_time") or 0), "w": w, "h": h, "fps": fps, "rotation": rotation,
+            "v": v["index"], "a": a["index"] if a else None,
+            "sig": json.dumps([v_sig, a_sig, rotation, round(float(fps), 1),
+                               [s["codec_type"] for s in streams]])}
+
+
+def check_complete(info):
+    """文件头写着 10 分钟、数据却只有 5 分钟的残缺文件，在这里拦下。"""
+    path, end = info["path"], info["start"] + info["duration"]
+    r = run(["ffprobe", "-v", "error", "-read_intervals", f"{max(info['start'], end - 10):.3f}%",
+             "-show_entries", "packet=pts_time,dts_time", "-of", "json", str(path)])
+    times = [float(t) for p in json.loads(r.stdout or "{}").get("packets", [])
+             for t in (p.get("pts_time"), p.get("dts_time")) if t]
+    if not times or max(times) < end - 3:
+        raise JobError(f"视频不完整（后半段数据缺失），请重新下载: {path.name}")
+
+
+def concat_copy(paths, maps, out, workdir):
+    lst = workdir / "list.txt"
+    lst.write_text("".join("file '%s'\n" % p.resolve().as_posix().replace("'", "'\\''")
+                           for p in paths), encoding="utf-8")
+    ffmpeg(["-f", "concat", "-safe", "0", "-i", str(lst), *maps, "-c", "copy",
+            "-movflags", "+faststart", str(out)])
+
+
+def check_output(out, expected, clips):
+    """确认成品时长正确，而且画面和声音都完整。"""
+    r = run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration",
+             "-of", "json", str(out)])
+    if r.returncode:
+        raise JobError("成品无法读取")
+    got = {s["codec_type"]: float(s.get("duration") or 0) for s in json.loads(r.stdout)["streams"]}
+    tolerance = 1 + 0.15 * clips
+    kinds = ["video"] + (["audio"] if "audio" in got else [])
+    for kind in kinds:
+        if abs(got.get(kind, 0) - expected) > tolerance:
+            raise JobError(f"成品时长不对({kind}): 应为 {hms(expected)}，实际 {hms(got.get(kind, 0))}")
+
+
+def reencode(infos, out, workdir):
+    big = max(infos, key=lambda i: i["w"] * i["h"])
+    w, h = big["w"] // 2 * 2, big["h"] // 2 * 2
+    rates = Counter()
+    for i in infos:
+        if 10 <= i["fps"] <= 61:
+            rates[i["fps"].limit_denominator(1001)] += i["duration"]
+    fps = rates.most_common(1)[0][0] if rates else Fraction(30)
+    vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+          f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p")
+    parts = []
+    for n, i in enumerate(infos, 1):
+        print(f"    转换 {n}/{len(infos)}: {i['path'].name}")
+        part = workdir / f"{n:05d}.mkv"
+        cmd = ["-i", str(i["path"])]
+        if i["a"] is None:
+            cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-map", f"0:{i['v']}", "-map", "1:a"]
+        else:
+            cmd += ["-map", f"0:{i['v']}", "-map", f"0:{i['a']}"]
+        ffmpeg(cmd + ["-vf", vf, "-af", "aresample=48000:async=1:first_pts=0,apad",
+                      "-t", f"{i['duration']:.3f}", "-c:v", "libx264", "-preset", "veryfast",
+                      "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", str(part)])
+        parts.append(part)
+    concat_copy(parts, ["-map", "0:v:0", "-map", "0:a:0"], out, workdir)
+
+
+def merge(clips, out):
+    infos = [probe(c) for c in clips]
+    for i in infos:
+        check_complete(i)
+    expected = sum(i["duration"] for i in infos)
+    size = sum(c.stat().st_size for c in clips)
+    if shutil.disk_usage(out.parent).free < size * 1.2:
+        raise JobError(f"硬盘空间不够，至少需要 {size * 1.2 / 1e9:.1f} GB")
+    with tempfile.TemporaryDirectory(prefix=".tmp-", dir=out.parent) as tmp:
+        tmp = Path(tmp)
+        draft = tmp / "out.mp4"
+        done = False
+        if len({i["sig"] for i in infos}) == 1:
+            try:
+                first = infos[0]
+                maps = ["-map", f"0:{first['v']}"]
+                if first["a"] is not None:
+                    maps += ["-map", f"0:{first['a']}"]
+                concat_copy(clips, maps, draft, tmp)
+                check_output(draft, expected, len(clips))
+                if probe(draft)["rotation"] != first["rotation"]:
+                    raise JobError("画面方向丢失")
+                print("  格式一致，直接拼接（无画质损失）")
+                done = True
+            except JobError as e:
+                print(f"  直接拼接不行，改用转换方式。原因: {e}")
+        else:
+            print("  各段格式不同，需要先统一格式（较慢）")
+        if not done:
+            reencode(infos, draft, tmp)
+            check_output(draft, expected, len(clips))
+        os.replace(draft, out)
+    return expected
+
+
+# ---------- 上传 ----------
+
+def youtube_client(base):
+    from google.auth.exceptions import RefreshError
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    from googleapiclient.discovery import build
+
+    token, secret = base / "token.json", base / "client_secret.json"
+    creds = Credentials.from_authorized_user_file(str(token), SCOPES) if token.exists() else None
+    if creds and not creds.valid:
+        try:
+            creds.refresh(Request())
+        except RefreshError:
+            print("YouTube 登录已过期，需要重新登录。")
+            creds = None
+    if not creds:
+        if not secret.exists():
+            sys.exit(f"缺少 {secret.name}，请先按「使用说明.md」第 2 步设置 YouTube。拼好的视频已保存。")
+        print("浏览器会打开 Google 登录页，请选择要上传到的频道。")
+        creds = InstalledAppFlow.from_client_secrets_file(str(secret), SCOPES).run_local_server(port=0)
+    token.touch(mode=0o600, exist_ok=True)
+    token.write_text(creds.to_json(), encoding="utf-8")
+    return build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+
+def send(request, sleep=time.sleep):
+    """断点续传；网络出错时自动重试。"""
+    import httplib2
+    from googleapiclient.errors import HttpError
+    failures, response = 0, None
+    while response is None:
+        try:
+            status, response = request.next_chunk()
+            failures = 0
+            if status:
+                print(f"\r  上传 {status.progress():.0%}", end="", flush=True)
+        except HttpError as e:
+            text = e.content.decode("utf-8", "replace") if isinstance(e.content, bytes) else str(e)
+            if re.search(r"quotaExceeded|uploadLimitExceeded|rateLimitExceeded|dailyLimitExceeded", text):
+                raise StopUploads("YouTube 今天的上传额度用完了，明天再运行会接着传") from e
+            if e.resp.status < 500:
+                raise JobError(f"YouTube 拒绝了上传: {text[:500]}") from e
+            failures += 1
+            problem = e
+        except (OSError, httplib2.HttpLib2Error) as e:
+            failures += 1
+            problem = e
+        else:
+            continue
+        if failures > 8:
+            raise JobError(f"网络一直失败: {problem}")
+        wait = min(60, 2 ** failures) + random.random()
+        print(f"\n  网络出错，{wait:.0f} 秒后重试")
+        sleep(wait)
+    print("\r  上传 100%")
+    return response
+
+
+def upload(yt, path, title, description, cfg):
+    from googleapiclient.http import MediaFileUpload
+    body = {
+        "snippet": {"title": re.sub(r"[<>]", "", title)[:100], "description": description,
+                    "tags": cfg["tags"], "categoryId": str(cfg["category_id"])},
+        "status": {"privacyStatus": cfg["privacy"], "selfDeclaredMadeForKids": cfg["made_for_kids"]},
+    }
+    media = MediaFileUpload(str(path), mimetype="video/mp4", chunksize=16 * 1024 * 1024, resumable=True)
+    return send(yt.videos().insert(part="snippet,status", body=body, media_body=media))
+
+
+# ---------- 主流程 ----------
+
+def fingerprint(clips):
+    text = json.dumps([[c.name, c.stat().st_size] for c in clips], ensure_ascii=False)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def baidu_download(cfg, dest):
+    print("从百度网盘下载（已下载过的会跳过）...")
+    r = subprocess.run([sys.executable, "-m", "bypy", "syncdown", cfg["baidu_remote_dir"], str(dest)])
+    if r.returncode:
+        sys.exit("百度网盘下载没有全部成功，先不拼接，以免缺片段。请重新运行，会接着下载。")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", nargs="?", default="run", choices=["run", "plan", "merge", "upload", "download"])
+    ap.add_argument("--dir", default=Path(__file__).resolve().parent, type=Path, help="工作目录")
+    args = ap.parse_args(argv)
+    base, cmd = args.dir.resolve(), args.command
+
+    cfg_path = base / "config.json"
+    user = json.loads(cfg_path.read_text(encoding="utf-8-sig")) if cfg_path.exists() else {}
+    if set(user) - set(DEFAULTS):
+        sys.exit(f"config.json 里有不认识的设置: {sorted(set(user) - set(DEFAULTS))}")
+    cfg = DEFAULTS | user
+    if cfg["privacy"] not in ("private", "unlisted", "public"):
+        sys.exit("config.json 的 privacy 只能是 private / unlisted / public")
+    src, dst = base / cfg["input_dir"], base / cfg["output_dir"]
+    src.mkdir(parents=True, exist_ok=True)
+    dst.mkdir(parents=True, exist_ok=True)
+
+    if cmd == "download" or (cmd == "run" and cfg["baidu_auto_download"]):
+        baidu_download(cfg, src)
+        if cmd == "download":
+            return 0
+
+    find_tools()
+    state_path = dst / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+    folders = sorted((d for d in src.iterdir() if d.is_dir() and not d.name.startswith(".")),
+                     key=lambda d: natural_key(d.name))
+    loose = [f.name for f in src.iterdir() if f.suffix.lower() in VIDEO_EXT]
+    if loose:
+        print(f"注意: 「{src.name}」里有 {len(loose)} 个视频没放进子文件夹，会被忽略。")
+    if not folders:
+        print(f"「{src}」里还没有文件夹。每个长视频建一个文件夹，把小视频放进去再运行。")
+        return 0
+
+    yt, failed = None, []
+    for folder in folders:
+        name = folder.name
+        print(f"\n【{name}】")
+        try:
+            clips = list_clips(folder)
+            if not clips:
+                print("  没有视频，跳过")
+                continue
+            job, fp = state.get(name, {}), fingerprint(clips)
+            if job.get("youtube_id") and cmd != "plan":
+                note = "" if job["fingerprint"] == fp else "（之后素材有变化；要重传请给文件夹改名）"
+                print(f"  已上传过: https://youtu.be/{job['youtube_id']}{note}")
+                continue
+            out = dst / f"{name}.mp4"
+            merged = job.get("fingerprint") == fp and out.exists()
+            if cmd == "plan" or (cmd != "upload" and not merged):
+                for n, c in enumerate(clips, 1):
+                    print(f"  {n:>3}. {c.name}")
+                warning = gap_warning(clips)
+                if warning:
+                    print(f"  ⚠ {warning}")
+            if cmd == "plan":
+                continue
+            if not merged:
+                if cmd == "upload":
+                    print("  还没拼接（或素材有变化），跳过")
+                    continue
+                seconds = merge(clips, out)
+                job = state[name] = {"fingerprint": fp, "seconds": seconds}
+                write_json(state_path, state)
+                print(f"  拼好了: {out.name}  时长 {hms(seconds)}  {out.stat().st_size / 1e6:.0f} MB")
+            if cmd == "merge":
+                continue
+            if job["seconds"] > YT_MAX_SECONDS or out.stat().st_size > YT_MAX_BYTES:
+                raise JobError("超过 YouTube 上限（12 小时 / 256 GB），请拆成两个文件夹")
+            yt = yt or youtube_client(base)
+            desc = folder / "description.txt"
+            text = desc.read_text(encoding="utf-8-sig") if desc.exists() else cfg["description"]
+            res = upload(yt, out, name, text, cfg)
+            job["youtube_id"] = res["id"]
+            write_json(state_path, state)
+            actual = res.get("status", {}).get("privacyStatus")
+            print(f"  已上传到频道「{res.get('snippet', {}).get('channelTitle', '?')}」({actual}): "
+                  f"https://youtu.be/{res['id']}")
+            if actual and actual != cfg["privacy"]:
+                print(f"  ⚠ 设置的是 {cfg['privacy']}，YouTube 实际给的是 {actual}，请到 YouTube Studio 查看")
+            if cfg["delete_merged_after_upload"]:
+                out.unlink()
+        except StopUploads as e:
+            print(f"\n  {e}")
+            failed.append(name)
+            break
+        except (JobError, OSError) as e:
+            print(f"  ✗ {e}")
+            failed.append(name)
+    print("\n" + (f"有 {len(failed)} 个没完成: {'、'.join(failed)}" if failed else "全部完成"))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+    sys.exit(main())
