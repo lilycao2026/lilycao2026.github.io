@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -180,6 +181,10 @@ def probe(path):
                                 "time_base", "extradata_hash")] if a else None
     return {"path": path, "duration": duration, "start": float(data["format"].get("start_time") or 0), "w": w, "h": h, "fps": fps, "rotation": rotation,
             "v": v["index"], "a": a["index"] if a else None,
+            "vcodec": v.get("codec_name"),
+            "key": (v.get("codec_name"), v["width"], v["height"], v.get("pix_fmt"), str(sar), rotation,
+                    round(float(fps)), *((a.get("codec_name"), a.get("sample_rate"), a.get("channels"))
+                                         if a else (None, None, None))),
             "sig": json.dumps([v_sig, a_sig, rotation, round(float(fps), 1),
                                [s["codec_type"] for s in streams]])}
 
@@ -243,6 +248,72 @@ def reencode(infos, out, workdir):
     concat_copy(parts, ["-map", "0:v:0", "-map", "0:a:0"], out, workdir)
 
 
+def packets(path):
+    r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries",
+             "stream=nb_read_packets", "-of", "csv=p=0", str(path)])
+    return int(re.search(r"\d+", r.stdout or "0")[0])
+
+
+def quick_merge(infos, out, workdir):
+    """多数几集原样保留，只转换格式不同的，再拼起来。"""
+    weight = Counter()
+    for i in infos:
+        weight[i["key"]] += i["duration"]
+    key = weight.most_common(1)[0][0]
+    codec, w, h, pix, sar, rotation, fps, acodec, rate, channels = key
+    if codec != "h264" or pix != "yuv420p" or acodec != "aac" or rotation or not fps:
+        raise JobError("这种格式不能快速拼接")
+    odd = [i for i in infos if i["key"] != key]
+    print(f"  {len(infos) - len(odd)} 集原样保留，{len(odd)} 集需要转换")
+    exact = Counter(i["fps"] for i in infos if i["key"] == key).most_common(1)[0][0]
+    vf = (f"scale=iw*sar:ih,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+          f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar={sar},fps={exact},format=yuv420p")
+
+    def one(job):
+        n, i = job
+        part = workdir / f"q{n:05d}.ts"
+        cmd = ["-i", str(i["path"])]
+        if i["key"] == key:
+            cmd += ["-map", f"0:{i['v']}", "-map", f"0:{i['a']}", "-c", "copy", "-bsf:v", "h264_mp4toannexb"]
+        else:
+            if i["a"] is None:
+                cmd += ["-f", "lavfi", "-i", f"anullsrc=r={rate}:cl=stereo", "-map", f"0:{i['v']}", "-map", "1:a"]
+            else:
+                cmd += ["-map", f"0:{i['v']}", "-map", f"0:{i['a']}"]
+            cmd += ["-vf", vf, "-af", f"aresample={rate}:async=1:first_pts=0,apad", "-t", f"{i['duration']:.3f}",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "160k",
+                    "-ar", str(rate), "-ac", str(channels)]
+        ffmpeg(cmd + ["-f", "mpegts", str(part)])
+        return part
+
+    parts = []
+    with ThreadPoolExecutor(2) as ex:
+        for n, part in enumerate(ex.map(one, enumerate(infos)), 1):
+            parts.append(part)
+            print(f"\r  处理 {n}/{len(infos)}", end="", flush=True)
+    print()
+    lst = workdir / "quick.txt"
+    lst.write_text("".join(f"file '{p.name}'\nduration {i['duration']:.6f}\n" for p, i in zip(parts, infos)),
+                   encoding="utf-8")
+    ffmpeg(["-f", "concat", "-safe", "0", "-i", str(lst), "-map", "0:v:0", "-map", "0:a:0", "-c", "copy",
+            "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(out)])
+    if packets(out) != sum(packets(p) for p in parts):
+        raise JobError("拼接后画面数量不对")
+
+    def seam(t):  # 每个接缝前后真正解码一次，看画面有没有坏
+        r = run(["ffmpeg", "-v", "error", "-ss", f"{max(0, t - 1):.3f}", "-i", str(out), "-t", "2", "-f", "null", "-"])
+        return bool(r.returncode or r.stderr.strip())
+    at, seams = 0, []
+    for i in infos[:-1]:
+        at += i["duration"]
+        seams.append(at)
+    with ThreadPoolExecutor(2) as ex:
+        if any(ex.map(seam, seams)):
+            raise JobError("接缝处画面有问题")
+    for p in parts:
+        p.unlink()
+
+
 def merge(clips, out):
     infos = [probe(c) for c in clips]
     for i in infos:
@@ -269,8 +340,15 @@ def merge(clips, out):
                 done = True
             except JobError as e:
                 print(f"  直接拼接不行，改用转换方式。原因: {e}")
-        else:
-            print("  各段格式不同，需要先统一格式（较慢）")
+        if not done:
+            try:
+                quick_merge(infos, draft, tmp)
+                check_output(draft, expected, len(clips))
+                done = True
+            except JobError as e:
+                print(f"  快速拼接不行，改用全部转换（较慢）。原因: {e}")
+                for p in tmp.glob("q*.ts"):
+                    p.unlink()
         if not done:
             reencode(infos, draft, tmp)
             check_output(draft, expected, len(clips))

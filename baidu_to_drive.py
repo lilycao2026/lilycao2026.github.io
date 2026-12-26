@@ -241,6 +241,7 @@ def move(word, join=True):
             saved.append(dest)
             continue
         folder = WORK / name
+        print("  先下载到云端临时电脑，拼好才会出现在 Drive。没看到 ✅ 之前别关这个页面")
         download(files, folder)
         clips = vj.list_clips(folder)
         clips = [c for c in clips if c.name in {f["server_filename"] for f in files}]
