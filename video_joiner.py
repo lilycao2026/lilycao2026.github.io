@@ -222,7 +222,27 @@ def check_output(out, expected, clips):
             raise JobError(f"成品时长不对({kind}): 应为 {hms(expected)}，实际 {hms(got.get(kind, 0))}")
 
 
-def reencode(infos, out, workdir):
+def convert(cmd, part, info, cache):
+    """转换一集。给了 cache 就存一份，断线后再运行可以直接用。"""
+    keep = None
+    if cache:
+        src = info["path"]
+        # 参数里去掉临时路径，换了设置或换了原片就不会误用旧的
+        tag = json.dumps([src.name, src.stat().st_size, [c for c in cmd if c != str(src)]], ensure_ascii=False)
+        keep = cache / (hashlib.md5(tag.encode()).hexdigest() + part.suffix)
+        if keep.exists():
+            shutil.copyfile(keep, part)
+            return True
+    ffmpeg(cmd + [str(part)])
+    if keep:
+        cache.mkdir(parents=True, exist_ok=True)
+        tmp = keep.with_name(keep.name + ".new")
+        shutil.copyfile(part, tmp)
+        os.replace(tmp, keep)
+    return False
+
+
+def reencode(infos, out, workdir, cache=None):
     big = max(infos, key=lambda i: i["w"] * i["h"])
     w, h = big["w"] // 2 * 2, big["h"] // 2 * 2
     rates = Counter()
@@ -234,16 +254,17 @@ def reencode(infos, out, workdir):
           f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p")
     parts = []
     for n, i in enumerate(infos, 1):
-        print(f"    转换 {n}/{len(infos)}: {i['path'].name}")
         part = workdir / f"{n:05d}.mkv"
         cmd = ["-i", str(i["path"])]
         if i["a"] is None:
             cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-map", f"0:{i['v']}", "-map", "1:a"]
         else:
             cmd += ["-map", f"0:{i['v']}", "-map", f"0:{i['a']}"]
-        ffmpeg(cmd + ["-vf", vf, "-af", "aresample=48000:async=1:first_pts=0,apad",
-                      "-t", f"{i['duration']:.3f}", "-c:v", "libx264", "-preset", "veryfast",
-                      "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", str(part)])
+        cmd += ["-vf", vf, "-af", "aresample=48000:async=1:first_pts=0,apad",
+                "-t", f"{i['duration']:.3f}", "-c:v", "libx264", "-preset", "veryfast",
+                "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+        again = convert(cmd, part, i, cache)
+        print(f"    转换 {n}/{len(infos)}: {i['path'].name}" + ("（上次做好的）" if again else ""), flush=True)
         parts.append(part)
     concat_copy(parts, ["-map", "0:v:0", "-map", "0:a:0"], out, workdir)
 
@@ -254,7 +275,7 @@ def packets(path):
     return int(re.search(r"\d+", r.stdout or "0")[0])
 
 
-def quick_merge(infos, out, workdir):
+def quick_merge(infos, out, workdir, cache=None):
     """多数几集原样保留，只转换格式不同的，再拼起来。"""
     weight = Counter()
     for i in infos:
@@ -283,7 +304,11 @@ def quick_merge(infos, out, workdir):
             cmd += ["-vf", vf, "-af", f"aresample={rate}:async=1:first_pts=0,apad", "-t", f"{i['duration']:.3f}",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "160k",
                     "-ar", str(rate), "-ac", str(channels)]
-        ffmpeg(cmd + ["-f", "mpegts", str(part)])
+        cmd += ["-f", "mpegts"]
+        if i["key"] == key:
+            ffmpeg(cmd + [str(part)])
+        else:
+            convert(cmd, part, i, cache)
         return part
 
     parts = []
@@ -314,7 +339,7 @@ def quick_merge(infos, out, workdir):
         p.unlink()
 
 
-def merge(clips, out):
+def merge(clips, out, cache=None):
     infos = [probe(c) for c in clips]
     for i in infos:
         check_complete(i)
@@ -342,7 +367,7 @@ def merge(clips, out):
                 print(f"  直接拼接不行，改用转换方式。原因: {e}")
         if not done:
             try:
-                quick_merge(infos, draft, tmp)
+                quick_merge(infos, draft, tmp, cache)
                 check_output(draft, expected, len(clips))
                 done = True
             except JobError as e:
@@ -350,7 +375,7 @@ def merge(clips, out):
                 for p in tmp.glob("q*.ts"):
                     p.unlink()
         if not done:
-            reencode(infos, draft, tmp)
+            reencode(infos, draft, tmp, cache)
             check_output(draft, expected, len(clips))
         os.replace(draft, out)
     return expected

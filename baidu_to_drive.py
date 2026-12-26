@@ -241,17 +241,18 @@ def move(word, join=True):
             saved.append(dest)
             continue
         folder = WORK / name
-        print("  先下载到云端临时电脑，拼好才会出现在 Drive。没看到 ✅ 之前别关这个页面")
+        print("  先下载到云端临时电脑，拼好才会出现在 Drive。断线了就重新运行 ① ②，做好的不用重做")
         download(files, folder)
         clips = vj.list_clips(folder)
         clips = [c for c in clips if c.name in {f["server_filename"] for f in files}]
         gap = vj.gap_warning(clips)
         if join:
             print(f"  顺序：{clips[0].name} → {clips[-1].name}" + (f"\n  ⚠ {gap}" if gap else ""))
-            draft = WORK / f"{name}.mp4"
-            print(f"  拼好了，全长 {vj.hms(vj.merge(clips, draft))}，正在存进 Drive")
+            draft, cache = WORK / f"{name}.mp4", OUT / "未完成（断线续做用）" / name
+            print(f"  拼好了，全长 {vj.hms(vj.merge(clips, draft, cache))}，正在存进 Drive")
             to_drive(draft, dest)
             draft.unlink()
+            shutil.rmtree(cache, ignore_errors=True)
         else:
             for c in clips:
                 to_drive(c, dest / c.name)
