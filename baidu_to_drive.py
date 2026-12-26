@@ -19,6 +19,10 @@ class Stop(Exception):
     pass
 
 
+class NoRoom(Stop):
+    pass
+
+
 def app_key():
     if not APP:
         import importlib.util
@@ -124,6 +128,10 @@ def show():
         print("  ", i["server_filename"])
     if len(names) > 15:
         print(f"   …… 一共 {len(names)} 个，在 ② 填编号就行")
+    left = room()
+    if left is not None:
+        print(f"\nDrive 还剩约 {left / 1e9:.1f} GB，按平均每部 1 GB 算，大约能放 {int(left / 1.2e9)} 部")
+    print("一次做几部就填 1-5，或 1,3,55")
 
 
 def pick(word):
@@ -225,7 +233,48 @@ def to_drive(src, dest):
     os.replace(tmp, dest)
 
 
+def room():
+    """Drive 还剩多少字节；看不出来就返回 None。"""
+    try:
+        return shutil.disk_usage(OUT).free
+    except OSError:
+        return None
+
+
+def numbers(word):
+    """「1-5」「1,3,55」-> 编号列表；其他写法返回 None。"""
+    word = re.sub(r"[，、\s]+", ",", word.strip()).replace("到", "-").replace("~", "-").strip(",")
+    if not re.fullmatch(r"\d+(-\d+)?(,\d+(-\d+)?)*", word) or word.isdigit():
+        return None
+    out = []
+    for part in word.split(","):
+        a, _, b = part.partition("-")
+        out += range(int(a), int(b or a) + 1)
+    return list(dict.fromkeys(out))
+
+
 def move(word, join=True):
+    many = numbers(word)
+    if many is None:
+        return move_one(word, join)
+    good, bad = [], []
+    for k, n in enumerate(many, 1):
+        print(f"\n━━━ 第 {k}/{len(many)} 部：{n} 号 ━━━")
+        try:
+            good += move_one(str(n), join)
+        except NoRoom as e:
+            bad.append(f"{n} 号起没做：{e}")
+            break
+        except (Stop, vj.JobError) as e:
+            print("❌", e)
+            bad.append(f"{n} 号：{str(e).splitlines()[0]}")
+    print(f"\n━━━ 全部结束：成功 {len(good)} 部 ━━━")
+    for b in bad:
+        print("  没成功：", b)
+    return good
+
+
+def move_one(word, join=True):
     top, t0 = pick(word), time.time()
     found = groups(top["path"])
     if not found:
@@ -240,6 +289,9 @@ def move(word, join=True):
             print("  Drive 里已经有了，跳过")
             saved.append(dest)
             continue
+        left, need = room(), sum(f["size"] for f in files) * 1.3
+        if left is not None and left < need:
+            raise NoRoom(f"Drive 只剩约 {left / 1e9:.1f} GB，这部大约要 {need / 1e9:.1f} GB，请先腾地方")
         folder = WORK / name
         print("  先下载到云端临时电脑，拼好才会出现在 Drive。断线了就重新运行 ① ②，做好的不用重做")
         download(files, folder)
