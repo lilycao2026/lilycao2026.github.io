@@ -44,22 +44,58 @@ def get(path, **k):
     raise Stop("百度说访问太频繁，过几分钟再运行")
 
 
-def login():
+def save_login(t):
+    """登录信息只存在自己的 Drive 里；先写临时文件，断电也不会弄坏旧的。"""
     global TOKEN
-    OUT.mkdir(parents=True, exist_ok=True)
-    if SAVED.exists():
-        t = oauth(grant_type="refresh_token", refresh_token=json.loads(SAVED.read_text())["refresh_token"])
-        if "access_token" in t:
-            SAVED.write_text(json.dumps(t))
+    t["saved_at"] = time.time()
+    tmp = SAVED.with_name(SAVED.name + ".new")
+    tmp.write_text(json.dumps(t))
+    os.replace(tmp, SAVED)
+    TOKEN = t["access_token"]
+
+
+def works(token):
+    r = requests.get(API + "nas", params={"method": "uinfo", "access_token": token}, headers=UA, timeout=30).json()
+    return r.get("errno") == 0
+
+
+def saved_login():
+    """存过的登录还能用就直接用，快到期才续。成功返回 True。"""
+    global TOKEN
+    if not SAVED.exists():
+        return False
+    try:
+        t = json.loads(SAVED.read_text())
+        age = time.time() - t.get("saved_at", 0)
+        if age < t.get("expires_in", 0) * 0.7 and works(t["access_token"]):
             TOKEN = t["access_token"]
-            return
+            return True
+        new = oauth(grant_type="refresh_token", refresh_token=t["refresh_token"])
+        if "access_token" in new:
+            save_login({**t, **new})
+            return True
+        if works(t["access_token"]):
+            TOKEN = t["access_token"]
+            return True
+    except requests.RequestException:
+        raise Stop("连不上百度，登录信息还在，过一会儿再点一次 ① 就行，不用重新拿码")
+    except (ValueError, KeyError):
+        pass
+    return False
+
+
+def login():
+    OUT.mkdir(parents=True, exist_ok=True)
+    if saved_login():
+        print("已用上次的登录，不用再贴码")
+        return
     print("打开这个网址，用短信登录百度，点同意，页面会显示一串「百度登录码」，复制它：\n（这只是登录百度，跟版权授权书无关）\n")
     print(f"{OAUTH}authorize?client_id={app_key()['client_id']}&response_type=code&redirect_uri=oob&scope=basic+netdisk\n")
     t = oauth(grant_type="authorization_code", code=input("把百度登录码贴在这里，回车：").strip(), redirect_uri="oob")
     if "access_token" not in t:
         raise Stop(f"登录码不对或过期了（每个码只能用一次），请重新运行 ①。{t.get('error_description', '')}")
-    SAVED.write_text(json.dumps(t))
-    TOKEN = t["access_token"]
+    save_login(t)
+    print("登录已保存，以后不用再贴码")
 
 
 def ls(d):
