@@ -72,13 +72,22 @@ def ls(d):
 
 
 def folders():
-    return sorted((i for i in ls(START) if i["isdir"]), key=lambda i: -i["server_mtime"])
+    """「我的资源」里的剧；「更新汇总」这种只装着很多文件夹的，展开一层。"""
+    out = []
+    for i in (i for i in ls(START) if i["isdir"]):
+        items = ls(i["path"])
+        inner = [x for x in items if x["isdir"]]
+        out += inner if len(inner) >= 5 and len(inner) == len(items) else [i]
+    return sorted(out, key=lambda i: vj.natural_key(i["server_filename"]))
 
 
 def show():
     print(f"\n✅ 百度已连接。「{START.strip('/')}」里的文件夹：")
-    for i in folders():
+    names = folders()
+    for i in names[:15]:
         print("  ", i["server_filename"])
+    if len(names) > 15:
+        print(f"   …… 一共 {len(names)} 个，在 ② 填编号就行")
 
 
 def pick(word):
@@ -90,6 +99,8 @@ def pick(word):
         hit = [i for i in names if re.match(rf"0*{int(word)}(?!\d)", i["server_filename"])]
     else:
         hit = [i for i in names if i["server_filename"] == word] or [i for i in names if word in i["server_filename"]]
+    if len({i["server_filename"] for i in hit}) == 1:  # 同一部存了两份，用一份就行
+        hit = hit[:1]
     if len(hit) != 1:
         raise Stop("没找到，请先在百度 App 里点「保存」存到「我的资源」" if not hit else
                    "找到好几个，请填完整名字：\n  " + "\n  ".join(i["server_filename"] for i in hit))
