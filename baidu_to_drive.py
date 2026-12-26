@@ -53,11 +53,11 @@ def login():
             SAVED.write_text(json.dumps(t))
             TOKEN = t["access_token"]
             return
-    print("打开这个网址，用短信登录百度，同意后复制那串授权码：\n")
+    print("打开这个网址，用短信登录百度，点同意，页面会显示一串「百度登录码」，复制它：\n（这只是登录百度，跟版权授权书无关）\n")
     print(f"{OAUTH}authorize?client_id={app_key()['client_id']}&response_type=code&redirect_uri=oob&scope=basic+netdisk\n")
-    t = oauth(grant_type="authorization_code", code=input("把授权码贴在这里，回车：").strip(), redirect_uri="oob")
+    t = oauth(grant_type="authorization_code", code=input("把百度登录码贴在这里，回车：").strip(), redirect_uri="oob")
     if "access_token" not in t:
-        raise Stop(f"授权码不对或过期了，请重新运行。{t.get('error_description', '')}")
+        raise Stop(f"登录码不对或过期了（每个码只能用一次），请重新运行 ①。{t.get('error_description', '')}")
     SAVED.write_text(json.dumps(t))
     TOKEN = t["access_token"]
 
