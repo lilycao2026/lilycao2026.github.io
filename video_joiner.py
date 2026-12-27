@@ -468,10 +468,20 @@ def check_seams(out, infos):
             raise JobError("接缝处画面有问题")
 
 
-def merge(clips, out, cache=None):
-    with ThreadPoolExecutor(4) as ex:
-        infos = list(ex.map(probe, clips))
-        list(ex.map(check_complete, infos))
+def merge(clips, out, cache=None, *, verified=None):
+    # Reuse checks from the same download attempt only if the files are unchanged.
+    def identity(p):
+        st = p.stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    def inspect(p):
+        entry = (verified or {}).get(p)
+        if entry is not None and entry[0] == identity(p):
+            return entry[1]
+        info = probe(p)
+        check_complete(info)
+        return info
+    with ThreadPoolExecutor(WORKERS) as ex:
+        infos = list(ex.map(inspect, clips))
     want = {"audio": any(i["a"] is not None for i in infos),
             "area": int(max(i["path_area"] for i in infos) * NEAR)}
     expected = sum(i["duration"] for i in infos)
