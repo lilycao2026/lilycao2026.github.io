@@ -29,6 +29,7 @@ class Ahead:
         """before：排在前面的那一份。等它下完才开始下，等它拼完才开始拼。"""
         self.key, self.loud, self.stop = job["key"], threading.Event(), threading.Event()
         self.before, self.downloaded = before, threading.Event()
+        self.verified = {}
         self.result = None  # 拼好了才有：(素材指纹, 秒数)
         self.thread = threading.Thread(target=self._run, args=(source, dict(job), box, cpu), daemon=True)
         self.thread.start()
@@ -58,15 +59,16 @@ class Ahead:
                 if self.stop.is_set():
                     return
             try:
-                clips, verified = [dirs[f.get("dir", "")] / f["name"] for f in files], {}
+                clips, verified = [dirs[f.get("dir", "")] / f["name"] for f in files], self.verified
                 if self.stop.is_set() or Pipeline.broken(clips, verified):
                     return
                 seconds = vj.merge(clips, box / f"{job['key']}.mp4", verified=verified, quick_only=True)
                 self.result = fingerprint(files), seconds
             finally:
                 cpu.release()
-        except Exception:
-            pass
+        except Exception as e:
+            if not self.stop.is_set():
+                print(f"  后台准备 {self.key} 未完成：{type(e).__name__}: {e}", flush=True)
         finally:
             self.downloaded.set()  # 失败了也要放行后面的
 
@@ -111,6 +113,7 @@ class Pipeline:
         self.work, self.premium, self.ask = Path(work), premium, ask
         self.searches, self.rivals = RESEARCH_PER_RUN, {}
         self._scan_cache = {}
+        self._ahead_verified = {}
         self.work.mkdir(parents=True, exist_ok=True)
         self.aheads, self.queue, self.cpu = [], [], threading.Lock()
         self.known = {}
@@ -230,6 +233,7 @@ class Pipeline:
             except BaseException:  # 用户按了停止
                 self.drop()
                 raise
+            self._ahead_verified = first.verified
             if first.result:
                 self.aheads.pop(0)
                 return first.result
@@ -319,6 +323,12 @@ class Pipeline:
     def produce(self, j):
         """得到质检过的完整 MP4，并在 Drive 02_待上传 存一份。"""
         done = self.local(j)
+        local_out = self.work / j["key"] / f"{j['key']}.mp4"
+        if done and local_out.is_file() and local_out.stat().st_size == j.get("size") \
+                and j.get("md5") == md5(local_out):
+            print("  本机成品完整，优先使用本机文件")
+            self.scan(j)
+            return local_out
         if done and j.get("md5") == md5(done):
             print("  成品已经做好，直接用")
             self.scan(j)
@@ -331,6 +341,7 @@ class Pipeline:
         box, clips = self.work / j["key"], []
         dirs = places(files, box)
         out = box / f"{j['key']}.mp4"
+        self._ahead_verified = {}
         ahead = self.settle(j["key"])
         if ahead and ahead[0] == print_ and out.is_file():
             print("  后台已经下载并拼好")
@@ -339,7 +350,8 @@ class Pipeline:
             return self.finished(j, out, ahead[1], print_, dirs)
         self.drop()
         self.make_space(j["key"], total * 3)
-        verified = {}
+        verified = self._ahead_verified
+        self._ahead_verified = {}
         download_seconds = check_seconds = 0.0
         for attempt in (1, 2):
             started = time.monotonic()
