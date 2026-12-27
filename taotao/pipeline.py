@@ -18,6 +18,7 @@ from .youtube import SessionGone, Unclear
 STAGES = [1, 3, 10, 30]
 MAX_ATTEMPTS = 3
 AHEAD = 2  # 后台提前准备几部：一部拼接，一部下载
+KNOWN_FIRST = 10  # 开工前至少有几部查过热度；够了就直接开始下载
 RESEARCH_PER_RUN = 60  # 搜索次数；YouTube 每天默认 100 次
 
 
@@ -578,7 +579,10 @@ class Pipeline:
     def rank(self, jobs):
         """先接着做半成品，再按调查结果排；同分按编号。"""
         rows = self.store.rights()
-        new = [j for j in jobs if j["status"] == "queued" and not j.get("research")][:max(0, self.searches)]
+        # 其余的轮到时再查（package 里），不让下载干等
+        queued = [j for j in jobs if j["status"] == "queued"]
+        short = KNOWN_FIRST - sum(bool(j.get("research")) for j in queued)
+        new = [j for j in queued if not j.get("research")][:max(0, min(short, self.searches))]
         if new:
             print(f"先查 {len(new)} 部的简介和热度，决定先做哪部…", flush=True)
             self.known = research.baike_many([j["name"] for j in new])

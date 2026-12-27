@@ -215,6 +215,22 @@ def test_pipeline_keeps_three_dramas_moving(w, monkeypatch):
     assert third.is_set() and most == {"merge": 1, "download": 1}
 
 
+def test_ranking_does_not_hold_up_the_download(w, monkeypatch):
+    """查过的够多就不再查，直接开工；不够时只补到够用。"""
+    p, asked = w.pipe(), []
+    monkeypatch.setattr(research, "baike_many", lambda names: {n: None for n in names})
+    monkeypatch.setattr(p, "research", lambda j, row: asked.append(j["key"]))
+    jobs = [{"key": f"{n:03d}", "name": str(n), "status": "queued"} for n in range(30)]
+    for j in jobs[:7]:
+        j["research"] = {"youtube_same": 0}
+    p.rank(jobs)
+    assert asked == ["007", "008", "009"]
+    for j in jobs[:12]:
+        j["research"] = {"youtube_same": 0}
+    asked.clear()
+    assert len(p.rank(jobs)) == 30 and asked == []
+
+
 def test_research_is_parallel_and_survives_errors(w, monkeypatch):
     def baike(name, get=None):
         if name == "坏":
