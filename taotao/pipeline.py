@@ -257,11 +257,12 @@ class Pipeline:
         box, clips = self.work / j["key"], []
         dirs = places(files, box)
         self.settle(j["key"])
+        verified = {}
         for attempt in (1, 2):
             for d, folder in dirs.items():
                 self.source.fetch([f for f in files if f.get("dir", "") == d], folder)
             clips = [dirs[f.get("dir", "")] / f["name"] for f in files]
-            bad = self.broken(clips)
+            bad = self.broken(clips, verified)
             if not bad:
                 break
             for c in bad:
@@ -273,7 +274,7 @@ class Pipeline:
         self.look_ahead()
         out = box / f"{j['key']}.mp4"
         try:
-            seconds = vj.merge(clips, out, self.store.dir["work"] / j["key"])
+            seconds = vj.merge(clips, out, self.store.dir["work"] / j["key"], verified=verified)
         except vj.JobError as e:
             raise ItemError(str(e)) from None
         info = vj.probe(out)
@@ -291,15 +292,32 @@ class Pipeline:
         return out
 
     @staticmethod
-    def broken(clips):
+    def broken(clips, verified=None):
+        verified = {} if verified is None else verified
+        def identity(c):
+            st = c.stat()
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         def ok(c):
             try:
-                vj.check_complete(vj.probe(c))
-                return True
-            except vj.JobError:
-                return False
-        with ThreadPoolExecutor(4) as ex:
-            return [c for c, good in zip(clips, ex.map(ok, clips)) if not good]
+                before = identity(c)
+                old = verified.get(c)
+                if old is not None and old[0] == before:
+                    return old
+                info = vj.probe(c)
+                vj.check_complete(info)
+                return (before, info) if before == identity(c) else None
+            except (vj.JobError, OSError):
+                return None
+        with ThreadPoolExecutor(vj.WORKERS) as ex:
+            results = list(ex.map(ok, clips))
+        bad = []
+        for c, entry in zip(clips, results):
+            if entry is None:
+                verified.pop(c, None)
+                bad.append(c)
+            else:
+                verified[c] = entry
+        return bad
 
     @staticmethod
     def copy(src, dest):
@@ -511,7 +529,8 @@ class Pipeline:
                     misses += 1
                     self.store.update(j, "failed", f"失败：{e}", error=str(e)[:800], attempts=j.get("attempts", 0) + 1)
                     out["failed"].append(j["key"])
-                    shutil.rmtree(self.work / j["key"], ignore_errors=True)
+                    # Keep downloaded source files for retry; broken() removes invalid clips.
+                    # Successful jobs still clean their working directories.
                     size = self.stage()[1]
                     if whole and misses > max(2, (size or 60) // 3):
                         raise SystemPause(f"这一批失败太多（{misses} 部），先停下。请看错误原因，修好后再点 Start") from None
