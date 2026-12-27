@@ -309,6 +309,7 @@ def reencode(infos, out, workdir, cache=None):
         cmd += ["-vf", vf, "-af", "aresample=48000:async=1:first_pts=0,apad",
                 "-t", f"{i['duration']:.3f}", "ENC", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                 "-f", "mpegts"]
+        print(f"    开始转换 {n}/{len(infos)}: {i['path'].name} ({i['duration']:.0f} 秒)", flush=True)
         again = convert(cmd, part, i, cache)
         print(f"    转换 {n}/{len(infos)}: {i['path'].name}" + ("（上次做好的）" if again else ""), flush=True)
         parts.append(part)
@@ -331,7 +332,7 @@ def quick_merge(infos, out, workdir, cache=None):
     key = weight.most_common(1)[0][0]
     codec, w, h, pix, sar, rotation, fps, acodec, rate, channels = key
     if codec != "h264" or pix != "yuv420p" or acodec != "aac" or rotation or not fps:
-        raise JobError("这种格式不能快速拼接")
+        raise JobError(f"快速拼接格式不兼容: codec={codec}, pix={pix}, audio={acodec}, rotation={rotation}, fps={fps}")
     odd = [i for i in infos if i["key"] != key]
     if any(i["w"] * i["h"] > w * h for i in odd):
         raise JobError("有几集分辨率更高，快速拼接会降低它们的画质")
