@@ -337,3 +337,13 @@ def test_csv_is_generated_for_everything(w):
     with open(w.box / "06_授权资料" / "授权清单.csv", encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
     assert [r["编号"] for r in rows] == ["001", "002"] and {r["视频授权"] for r in rows} == {"未确认"}
+
+
+def test_old_baidu_notebook_still_works(w, monkeypatch):
+    """baidu.ipynb 用的 move()：下载、拼接、存进 Drive。"""
+    w.drama("045.甲", 3)
+    out = w.tmp / "百度搬来"
+    out.mkdir()
+    monkeypatch.setattr(b, "OUT", out)
+    monkeypatch.setattr(b, "WORK", w.tmp / "work")
+    assert [p.name for p in b.move("45", True)] == ["045.甲.mp4"] and (out / "045.甲.mp4").stat().st_size > 1000
