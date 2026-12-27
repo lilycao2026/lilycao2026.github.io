@@ -276,7 +276,8 @@ def test_old_failures_make_room(w, monkeypatch):
     monkeypatch.setattr(pl.shutil, "disk_usage", lambda d: usage(100 - 40 * len(list(p.work.glob("00[12]")))))
     p.make_space("004", 50)
     assert sorted(d.name for d in p.work.iterdir()) == ["002", "003", "004"]  # 只删最早失败的，够了就停
-    p.make_space("004", 10 ** 6)
+    with pytest.raises(pl.SystemPause):
+        p.make_space("004", 10 ** 6)
     assert sorted(d.name for d in p.work.iterdir()) == ["003", "004"]  # 没失败的和正在做的都不删
 
 
@@ -471,6 +472,34 @@ def test_cleanup_rules(w):
     for k in ("002", "003", "004", "005"):  # 近期公开 / 永久保留 / 唯一一份 / 版权未核对
         assert (w.box / path(k)).is_file(), k
     assert p.store.jobs["001"]["video_id"] and w.pipe().run("ALL")["done"] == []
+
+
+def test_uploaded_copies_are_deleted_only_when_the_next_one_does_not_fit(w):
+    for n in range(1, 8):
+        w.drama(f"00{n}.剧{n}", 1, kinds=("a",))
+    w.allow()
+    w.pipe().run("001-007")
+    shutil.rmtree(w.cloud / "我的资源" / "004.剧4")  # 百度原片没了
+    p = w.pipe()
+    p.prepare()
+    jobs, size = p.store.jobs, p.store.jobs["001"]["size"]
+    jobs["001"]["keep"] = True
+    jobs["002"]["status"] = "claim"
+    w.yt.db[jobs["003"]["video_id"]]["status"]["uploadStatus"] = "uploaded"  # YouTube 还没处理完
+    jobs["005"]["thumb_set"] = False
+    left = lambda: [k for k, j in sorted(jobs.items()) if j.get("video_path")]
+    clean = lambda need: gdrive.cleanup(p.store, p.drive, p.source, p.yt, need=int(size * need))
+    p.drive._quota = lambda: (int(size * 7.5), size * 10)
+    assert clean(0) == 0 and clean(1.4) == 0 and len(left()) == 7  # 放得下（89%）就一部都不删
+    p.drive._quota = lambda: (int(size * 7.5), size * 10)
+    jobs["007"]["uploaded_at"] = "2999"
+    clean(1.5)  # 90%：放不下，从最早的删起，低于 80% 就停
+    assert left()[:5] == ["001", "002", "003", "004", "005"] and "006" not in left()
+    p.drive._quota = lambda: (size * 9, size * 10)
+    clean(5)
+    assert left() == ["001", "002", "003", "004", "005"]  # 再紧张，这几部也不删
+    assert all((w.box / jobs[k]["video_path"]).is_file() for k in left())
+    assert jobs["006"]["video_id"] and w.pipe().todo([jobs["006"], jobs["007"]]) == []  # 清理后不会重做
 
 
 def test_dashboard(w):

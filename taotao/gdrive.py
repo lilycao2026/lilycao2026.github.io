@@ -1,6 +1,7 @@
 """Google Drive 配额和清理。只碰流水线自己做出来的文件，其他文件一概不动。"""
 import os
 import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -80,26 +81,46 @@ def cleanable(job, now=None):
     return False
 
 
-def cleanup(store, drive, source, yt, now=None):
-    """≥80% 才清理，清到 70% 为止。返回释放的字节数。"""
+def expendable(job):
+    """还没核对版权、但已经完整传到 YouTube 的。只有放不下新的一部时才动（频道主人 2026-12-27 同意永久删除）。
+    永久保留、版权有争议、百度原片不见了、封面没设好或没核实过的都不动。"""
+    return bool(job.get("video_path") and job.get("video_id") and job.get("verified_at") and job.get("thumb_set")
+                and not job.get("keep") and not job.get("missing") and job["status"] in ("review", "public"))
+
+
+def cleanup(store, drive, source, yt, now=None, need=0):
+    """≥80% 才清理，清到 70% 为止；还是放不下 need 时，再清已经传好的，够用就停。返回释放的字节数。"""
     used, total = drive.quota()
-    if not total or used * 100 / total < CLEAN:
+    tight = lambda level: (used + need - freed) * 100 / total >= level
+    freed = 0
+    if not total or used * 100 / total < CLEAN and not tight(STOP):
         return 0
-    freed, enough = 0, lambda: (used - freed) * 100 / total <= TARGET
+    enough = lambda: (used + need - freed) * 100 / total <= TARGET
     for d in store.dir["work"].iterdir():  # 已上传作品的转码缓存
         j = store.jobs.get(d.name)
         if d.is_dir() and j and j.get("video_id"):
             freed += drive.purge(d)
-    for j in sorted(store.jobs.values(), key=lambda j: j.get("uploaded_at", "")):
-        if enough():
-            break
-        p = store.box / j["video_path"] if j.get("video_path") else None
-        if not cleanable(j, now) or not p.is_file() or not recoverable(j, source, yt):
-            continue
+    oldest = sorted(store.jobs.values(), key=lambda j: j.get("uploaded_at", ""))
+    squeeze = tight(STOP)  # 真的放不下新的一部，才允许动第二类
+
+    def drop(j):
+        p = store.box / j["video_path"]
+        if not p.is_file() or not recoverable(j, source, yt):
+            return 0
         n = drive.purge(p)
-        freed += n
         store.update(j, video_path=None, cleaned_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                      note=f"Drive 成品已清理 {n / 1e6:.0f} MB（百度原片和 YouTube 都已核实还在）")
+        return n
+    for j in oldest:
+        if enough():
+            break
+        if cleanable(j, now):
+            freed += drop(j)
+    for j in oldest if squeeze else []:
+        if not tight(CLEAN):
+            break
+        if expendable(j):
+            freed += drop(j)
     if freed:
         print(f"  Drive 清理了 {freed / 1e9:.2f} GB")
     return freed
@@ -107,8 +128,13 @@ def cleanup(store, drive, source, yt, now=None):
 
 def ensure_room(store, drive, source, yt, need=0):
     """下载新任务前检查真实账户配额。"""
-    cleanup(store, drive, source, yt)
+    freed = cleanup(store, drive, source, yt, need=need)
     p = drive.percent(need)
+    for _ in range(6 if freed else 0):  # 刚删完，Google 的用量数字可能要过一会儿才更新
+        if p < STOP:
+            break
+        time.sleep(5)
+        p = drive.percent(need)
     if p >= STOP:
         raise SystemPause(f"Google Drive 放下这一部会用到 {p:.0f}%（上限 {STOP}%），已暂停新下载。"
-                          "请在管理页把看过的作品标记「版权已核对」、清理 Drive 或扩容，再点 Start 会接着做")
+                          "已经传好的成品都清理过了，请清理 Drive 里的其他文件或扩容，再点 Start 会接着做")
