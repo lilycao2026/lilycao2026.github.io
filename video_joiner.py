@@ -298,8 +298,10 @@ def reencode(infos, out, workdir, cache=None):
     # 先按 SAR 还原成方形像素，否则人物会被拉宽或压扁
     vf = (f"scale=trunc(iw*sar/2)*2:ih,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
           f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p")
-    parts = []
-    for n, i in enumerate(infos, 1):
+    use_gpu = gpu()
+    workers = 2 if use_gpu else min(2, max(1, (os.cpu_count() or 2) // 2))
+    def one(job):
+        n, i = job
         part = workdir / f"r{n:05d}.ts"
         cmd = ["-i", str(i["path"])]
         if i["a"] is None:
@@ -312,7 +314,10 @@ def reencode(infos, out, workdir, cache=None):
         print(f"    开始转换 {n}/{len(infos)}: {i['path'].name} ({i['duration']:.0f} 秒)", flush=True)
         again = convert(cmd, part, i, cache)
         print(f"    转换 {n}/{len(infos)}: {i['path'].name}" + ("（上次做好的）" if again else ""), flush=True)
-        parts.append(part)
+        return part
+    print(f"  并行转码：{workers} 个任务", flush=True)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        parts = list(ex.map(one, enumerate(infos, 1)))
     join_ts(parts, infos, out, workdir)
     for p in parts:
         p.unlink()
@@ -329,7 +334,12 @@ def quick_merge(infos, out, workdir, cache=None):
     weight = Counter()
     for i in infos:
         weight[i["key"]] += i["duration"]
-    key = weight.most_common(1)[0][0]
+    # Prefer a compatible full-resolution group so a minority of HD clips does not force a full encode.
+    max_area = max(i["w"] * i["h"] for i in infos)
+    candidates = {i["key"] for i in infos if i["key"][0] == "h264" and i["key"][3] == "yuv420p"
+                  and i["key"][5] == 0 and i["key"][6] and i["key"][7] == "aac"
+                  and i["w"] * i["h"] == max_area}
+    key = max(candidates, key=lambda k: (weight[k], str(k))) if candidates else weight.most_common(1)[0][0]
     codec, w, h, pix, sar, rotation, fps, acodec, rate, channels = key
     if codec != "h264" or pix != "yuv420p" or acodec != "aac" or rotation or not fps:
         raise JobError(f"快速拼接格式不兼容: codec={codec}, pix={pix}, audio={acodec}, rotation={rotation}, fps={fps}")
