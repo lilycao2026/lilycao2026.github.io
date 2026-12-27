@@ -179,7 +179,7 @@ def probe(path):
                                 "sample_aspect_ratio", "time_base", "color_transfer", "extradata_hash")]
     a_sig = [a.get(k) for k in ("index", "codec_name", "profile", "sample_rate", "channels",
                                 "time_base", "extradata_hash")] if a else None
-    return {"path": path, "duration": duration, "start": float(data["format"].get("start_time") or 0), "w": w, "h": h, "fps": fps, "rotation": rotation,
+    return {"path": path, "path_area": int(min(v["width"] * v["height"], w * h) * 0.98), "duration": duration, "start": float(data["format"].get("start_time") or 0), "w": w, "h": h, "fps": fps, "rotation": rotation,
             "v": v["index"], "a": a["index"] if a else None,
             "vcodec": v.get("codec_name"),
             "key": (v.get("codec_name"), v["width"], v["height"], v.get("pix_fmt"), str(sar), rotation,
@@ -208,13 +208,18 @@ def concat_copy(paths, maps, out, workdir):
             "-movflags", "+faststart", str(out)])
 
 
-def check_output(out, expected, clips):
-    """确认成品时长正确，而且画面和声音都完整。"""
-    r = run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration",
+def check_output(out, expected, clips, audio=False, area=0):
+    """确认成品时长正确，而且画面和声音都完整；audio=原片有声音，area=原片最大画面。"""
+    r = run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration,width,height",
              "-of", "json", str(out)])
     if r.returncode:
         raise JobError("成品无法读取")
-    got = {s["codec_type"]: float(s.get("duration") or 0) for s in json.loads(r.stdout)["streams"]}
+    streams = json.loads(r.stdout)["streams"]
+    got = {s["codec_type"]: float(s.get("duration") or 0) for s in streams}
+    if audio and "audio" not in got:
+        raise JobError("成品没有声音")
+    if max((s.get("width", 0) * s.get("height", 0) for s in streams), default=0) < area:
+        raise JobError("成品分辨率变小了")
     tolerance = 1 + 0.15 * clips
     kinds = ["video"] + (["audio"] if "audio" in got else [])
     for kind in kinds:
@@ -222,8 +227,38 @@ def check_output(out, expected, clips):
             raise JobError(f"成品时长不对({kind}): 应为 {hms(expected)}，实际 {hms(got.get(kind, 0))}")
 
 
+_GPU = None
+
+
+def gpu():
+    """真的用 NVENC 编一小段，能成功才算有 GPU（只看编码器列表不准）。"""
+    global _GPU
+    if _GPU is None:
+        _GPU = run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.2", "-pix_fmt", "yuv420p",
+                    "-c:v", "h264_nvenc", "-f", "null", "-"]).returncode == 0
+        print("  转码方式：" + ("GPU（NVENC）" if _GPU else "CPU"), flush=True)
+    return _GPU
+
+
+CPU_ENC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
+GPU_ENC = ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
+
+
+def encode(cmd, part):
+    """cmd 里的 "ENC" 换成实际编码器；GPU 失败自动改用 CPU。"""
+    def fill(enc):
+        n = cmd.index("ENC")
+        return cmd[:n] + enc + cmd[n + 1:] + [str(part)]
+    if gpu():
+        try:
+            return ffmpeg(fill(GPU_ENC))
+        except JobError:
+            print("  GPU 转码失败，这一集改用 CPU", flush=True)
+    ffmpeg(fill(CPU_ENC))
+
+
 def convert(cmd, part, info, cache):
-    """转换一集。给了 cache 就存一份，断线后再运行可以直接用。"""
+    """转换一集。给了 cache 就存一份，断线后再运行可以直接用（换了 GPU/CPU 也能用）。"""
     keep = None
     if cache:
         src = info["path"]
@@ -233,13 +268,23 @@ def convert(cmd, part, info, cache):
         if keep.exists():
             shutil.copyfile(keep, part)
             return True
-    ffmpeg(cmd + [str(part)])
+    encode(cmd, part)
     if keep:
         cache.mkdir(parents=True, exist_ok=True)
         tmp = keep.with_name(keep.name + ".new")
         shutil.copyfile(part, tmp)
         os.replace(tmp, keep)
     return False
+
+
+def join_ts(parts, infos, out, workdir):
+    lst = workdir / "parts.txt"
+    lst.write_text("".join(f"file '{p.name}'\nduration {i['duration']:.6f}\n" for p, i in zip(parts, infos)),
+                   encoding="utf-8")
+    ffmpeg(["-f", "concat", "-safe", "0", "-i", str(lst), "-map", "0:v:0", "-map", "0:a:0", "-c", "copy",
+            "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(out)])
+    if packets(out) != sum(packets(p) for p in parts):
+        raise JobError("拼接后画面数量不对")
 
 
 def reencode(infos, out, workdir, cache=None):
@@ -250,23 +295,26 @@ def reencode(infos, out, workdir, cache=None):
         if 10 <= i["fps"] <= 61:
             rates[i["fps"].limit_denominator(1001)] += i["duration"]
     fps = rates.most_common(1)[0][0] if rates else Fraction(30)
-    vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+    # 先按 SAR 还原成方形像素，否则人物会被拉宽或压扁
+    vf = (f"scale=trunc(iw*sar/2)*2:ih,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
           f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p")
     parts = []
     for n, i in enumerate(infos, 1):
-        part = workdir / f"{n:05d}.mkv"
+        part = workdir / f"r{n:05d}.ts"
         cmd = ["-i", str(i["path"])]
         if i["a"] is None:
             cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-map", f"0:{i['v']}", "-map", "1:a"]
         else:
             cmd += ["-map", f"0:{i['v']}", "-map", f"0:{i['a']}"]
         cmd += ["-vf", vf, "-af", "aresample=48000:async=1:first_pts=0,apad",
-                "-t", f"{i['duration']:.3f}", "-c:v", "libx264", "-preset", "veryfast",
-                "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+                "-t", f"{i['duration']:.3f}", "ENC", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                "-f", "mpegts"]
         again = convert(cmd, part, i, cache)
         print(f"    转换 {n}/{len(infos)}: {i['path'].name}" + ("（上次做好的）" if again else ""), flush=True)
         parts.append(part)
-    concat_copy(parts, ["-map", "0:v:0", "-map", "0:a:0"], out, workdir)
+    join_ts(parts, infos, out, workdir)
+    for p in parts:
+        p.unlink()
 
 
 def packets(path):
@@ -285,6 +333,8 @@ def quick_merge(infos, out, workdir, cache=None):
     if codec != "h264" or pix != "yuv420p" or acodec != "aac" or rotation or not fps:
         raise JobError("这种格式不能快速拼接")
     odd = [i for i in infos if i["key"] != key]
+    if any(i["w"] * i["h"] > w * h for i in odd):
+        raise JobError("有几集分辨率更高，快速拼接会降低它们的画质")
     print(f"  {len(infos) - len(odd)} 集原样保留，{len(odd)} 集需要转换")
     exact = Counter(i["fps"] for i in infos if i["key"] == key).most_common(1)[0][0]
     vf = (f"scale=iw*sar:ih,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
@@ -302,7 +352,7 @@ def quick_merge(infos, out, workdir, cache=None):
             else:
                 cmd += ["-map", f"0:{i['v']}", "-map", f"0:{i['a']}"]
             cmd += ["-vf", vf, "-af", f"aresample={rate}:async=1:first_pts=0,apad", "-t", f"{i['duration']:.3f}",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "160k",
+                    "ENC", "-c:a", "aac", "-b:a", "160k",
                     "-ar", str(rate), "-ac", str(channels)]
         cmd += ["-f", "mpegts"]
         if i["key"] == key:
@@ -317,15 +367,14 @@ def quick_merge(infos, out, workdir, cache=None):
             parts.append(part)
             print(f"\r  处理 {n}/{len(infos)}", end="", flush=True)
     print()
-    lst = workdir / "quick.txt"
-    lst.write_text("".join(f"file '{p.name}'\nduration {i['duration']:.6f}\n" for p, i in zip(parts, infos)),
-                   encoding="utf-8")
-    ffmpeg(["-f", "concat", "-safe", "0", "-i", str(lst), "-map", "0:v:0", "-map", "0:a:0", "-c", "copy",
-            "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(out)])
-    if packets(out) != sum(packets(p) for p in parts):
-        raise JobError("拼接后画面数量不对")
+    join_ts(parts, infos, out, workdir)
+    for p in parts:
+        p.unlink()
 
-    def seam(t):  # 每个接缝前后真正解码一次，看画面有没有坏
+
+def check_seams(out, infos):
+    """每个接缝前后真正解码一次，看画面有没有坏；三种拼接方式都查。"""
+    def seam(t):
         r = run(["ffmpeg", "-v", "error", "-ss", f"{max(0, t - 1):.3f}", "-i", str(out), "-t", "2", "-f", "null", "-"])
         return bool(r.returncode or r.stderr.strip())
     at, seams = 0, []
@@ -335,14 +384,14 @@ def quick_merge(infos, out, workdir, cache=None):
     with ThreadPoolExecutor(2) as ex:
         if any(ex.map(seam, seams)):
             raise JobError("接缝处画面有问题")
-    for p in parts:
-        p.unlink()
 
 
 def merge(clips, out, cache=None):
-    infos = [probe(c) for c in clips]
-    for i in infos:
-        check_complete(i)
+    with ThreadPoolExecutor(4) as ex:
+        infos = list(ex.map(probe, clips))
+        list(ex.map(check_complete, infos))
+    want = {"audio": any(i["a"] is not None for i in infos),
+            "area": max(i["path_area"] for i in infos)}
     expected = sum(i["duration"] for i in infos)
     size = sum(c.stat().st_size for c in clips)
     if shutil.disk_usage(out.parent).free < size * 1.2:
@@ -358,7 +407,8 @@ def merge(clips, out, cache=None):
                 if first["a"] is not None:
                     maps += ["-map", f"0:{first['a']}"]
                 concat_copy(clips, maps, draft, tmp)
-                check_output(draft, expected, len(clips))
+                check_output(draft, expected, len(clips), **want)
+                check_seams(draft, infos)
                 if probe(draft)["rotation"] != first["rotation"]:
                     raise JobError("画面方向丢失")
                 print("  格式一致，直接拼接（无画质损失）")
@@ -368,15 +418,17 @@ def merge(clips, out, cache=None):
         if not done:
             try:
                 quick_merge(infos, draft, tmp, cache)
-                check_output(draft, expected, len(clips))
+                check_output(draft, expected, len(clips), **want)
+                check_seams(draft, infos)
                 done = True
             except JobError as e:
                 print(f"  快速拼接不行，改用全部转换（较慢）。原因: {e}")
-                for p in tmp.glob("q*.ts"):
+                for p in tmp.glob("*.ts"):
                     p.unlink()
         if not done:
             reencode(infos, draft, tmp, cache)
-            check_output(draft, expected, len(clips))
+            check_output(draft, expected, len(clips), **want)
+            check_seams(draft, infos)
         os.replace(draft, out)
     return expected
 

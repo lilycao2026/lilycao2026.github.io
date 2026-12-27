@@ -1,0 +1,92 @@
+<style>
+#tt{--bg:#faf7f5;--card:#fff;--ink:#241c1f;--mute:#7a6d72;--line:#e8dfdd;--pri:#c8324f;--ok:#25805a;--warn:#a86400;
+ font:14px/1.5 system-ui,"PingFang TC","Noto Sans TC",sans-serif;color:var(--ink);background:var(--bg);padding:20px;border-radius:12px}
+#tt *{box-sizing:border-box}#tt h1{font-size:20px;margin:0}#tt .top{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}
+#tt .mute{color:var(--mute);font-size:12px}#tt .cards{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
+#tt .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;min-width:88px;text-align:left;color:inherit;font:inherit}
+#tt .card b{display:block;font-size:20px;font-variant-numeric:tabular-nums}#tt .card.on{border-color:var(--pri);box-shadow:0 0 0 1px var(--pri)}
+#tt .bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden;max-width:420px}#tt .bar i{display:block;height:100%;background:var(--ok)}
+#tt .msg{padding:8px 12px;border-radius:8px;margin:12px 0;background:#fff3dc;color:#6b4300}#tt .msg:empty{display:none}
+#tt button.b,#tt a.b{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:6px;padding:5px 11px;font:inherit;cursor:pointer;text-decoration:none;display:inline-block}
+#tt button.b:hover{border-color:var(--pri)}#tt button.p{background:var(--pri);border-color:var(--pri);color:#fff}
+#tt .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+#tt input,#tt select,#tt textarea{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:5px 9px;max-width:100%}
+#tt .wrap{overflow:auto;max-height:520px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+#tt table{border-collapse:collapse;width:100%}#tt th,#tt td{padding:7px 10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+#tt th{position:sticky;top:0;background:var(--card);font-size:12px;color:var(--mute)}#tt tr.j{cursor:pointer}#tt tr.j:hover{background:var(--bg)}
+#tt .s{white-space:nowrap;font-weight:600}#tt .s.failed{color:var(--pri)}#tt .s.public,#tt .s.cleared{color:var(--ok)}#tt .s.rights,#tt .s.claim,#tt .s.review{color:var(--warn)}
+#tt .err{color:var(--pri);font-size:12px}#tt .imgs{display:flex;gap:12px;flex-wrap:wrap}#tt .imgs img{height:190px;max-width:100%;border-radius:6px;border:1px solid var(--line)}
+#tt dl{display:grid;grid-template-columns:110px 1fr;gap:4px 12px;margin:12px 0}#tt dt{color:var(--mute)}#tt dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+#tt details{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 14px;margin:12px 0}#tt summary{cursor:pointer;font-weight:600}
+#tt #det{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;margin-top:12px}#tt #det:empty{display:none}
+@media(prefers-color-scheme:dark){#tt{--bg:#1c1719;--card:#262023;--ink:#f1e9ea;--mute:#a99ba0;--line:#40363a;--pri:#ef6a84;--ok:#5cc596;--warn:#e2a64a}#tt .msg{background:#4a3510;color:#ffe2ad}#tt button.p{color:#2a0a12}}
+</style>
+<div id="tt">
+ <div class="top"><h1>桃桃漫劇 Studio</h1><span class="mute" id="when">读取中…</span></div>
+ <div class="msg" id="pause"></div><div class="cards" id="cards"></div>
+ <div id="quota"></div><div class="msg" id="msg" role="status"></div>
+ <details><summary>批量登记授权</summary>
+  <p class="mute">只登记你真的拿到影片和海报发行授权的作品。登记后会自动进入上传队列。</p>
+  <div class="row"><input id="r-which" placeholder="编号：001-050 或 045,047" size="24" aria-label="编号"><input id="r-owner" placeholder="版权方" aria-label="版权方">
+  <input id="r-proof" placeholder="授权证明：合同编号或文件名" size="26" aria-label="授权证明"><input id="r-end" placeholder="到期日 2027-12-31" size="16" aria-label="到期日"><input id="r-price" placeholder="授权价格" size="10" aria-label="授权价格"></div>
+  <div class="row"><label><input type="checkbox" id="r-ok"> 我确认这些作品的影片和海报都已取得发行授权</label><button class="b p" id="r-go">登记</button><button class="b" id="r-no">改为未确认</button></div>
+ </details>
+ <div class="row"><input id="q" placeholder="搜寻编号、剧名、标题" aria-label="搜寻"><button class="b" id="all">全选目前列表</button><span class="mute" id="n"></span></div>
+ <div class="row" id="ops"></div>
+ <div class="wrap"><table><thead><tr><th></th><th>编号</th><th>剧名</th><th>状态</th><th>标题 / 错误</th><th>Studio</th></tr></thead><tbody id="tb"></tbody></table></div>
+ <div id="det"></div>
+</div>
+<script>
+(()=>{
+const $=i=>document.querySelector('#tt #'+i), el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+const call=async(f,...a)=>{const r=await google.colab.kernel.invokeFunction('taotao.'+f,a,{});return r.data['application/json'].r};
+let D={jobs:[]},F='',sel=new Set(),open=null;
+const say=t=>{$('msg').textContent=t||''};
+const safe=u=>/^https:\/\/(studio\.youtube\.com|www\.youtube\.com|youtu\.be|baike\.baidu\.com)\//.test(u||'')?u:null;
+const GB=b=>(b/1e9).toFixed(1)+' GB';
+const OPS=[['retry','Retry'],['pause','Pause'],['resume','Resume'],['keep','Keep 永久保留'],['unkeep','取消 Keep'],['archive','Archive'],['unarchive','取消 Archive'],['ok','版权已核对'],['claim','有版权声明']];
+async function act(a,w,x){say('处理中…');try{const r=await call('act',a,w,x||{});say(r.error?'⚠ '+r.error:'✓ '+r.ok)}catch(e){say('⚠ 连线中断，请重新运行上面的格子')}await load();if(open)detail(open)}
+const doOp=(a,k)=>a=='ok'||a=='claim'?act('copyright',k,{result:a=='ok'?'clear':'claim'}):act(a,k);
+for(const [a,t] of OPS){const b=el('button','b',t);b.onclick=()=>sel.size?doOp(a,[...sel]):say('请先勾选作品');$('ops').append(b)}
+{const b=el('button','b','全部暂停');b.onclick=()=>act('stop',[]);$('ops').append(b)}
+function list(){const q=$('q').value.trim().toLowerCase();return D.jobs.filter(j=>(F=='archived'?j.archived:!j.archived&&(!F||(F=='paused'?j.paused:j.status==F)))&&(!q||(j.key+j.name+j.title).toLowerCase().includes(q)))}
+function draw(){
+ const c={};D.jobs.forEach(j=>{if(!j.archived)c[j.status]=(c[j.status]||0)+1});
+ $('cards').replaceChildren();
+ const add=(k,t,n)=>{const b=el('button','card'+(F==k?' on':''));b.append(el('b','',n),el('span','',t));b.onclick=()=>{F=k;draw()};$('cards').append(b)};
+ add('','总数',D.jobs.filter(j=>!j.archived).length);for(const k in D.labels)if(c[k]||!['duplicate'].includes(k))add(k,D.labels[k],c[k]||0);
+ add('paused','已暂停',D.jobs.filter(j=>j.paused).length);add('archived','已归档',D.jobs.filter(j=>j.archived).length);
+ $('pause').textContent=D.pause?'⏸ '+D.pause.reason:'';
+ $('when').textContent=(D.running?'● 流水线运行中':'○ 流水线未运行')+(D.stage&&D.stage.now?` · 第 ${D.stage.now} 批`:'')+(D.waiting?` · ${D.waiting} 个操作等待执行`:'')+` · 更新于 ${D.saved?new Date(D.saved).toLocaleString():'—'}`;
+ const q=D.quota;$('quota').replaceChildren();
+ if(q&&q.total){const p=q.used/q.total*100,b=el('div','bar'),i=el('i');i.style.width=Math.min(100,p)+'%';if(p>=80)i.style.background=p>=90?'var(--pri)':'var(--warn)';b.append(i);$('quota').append(el('div','mute',`Google Drive：${GB(q.used)} / ${GB(q.total)}（${p.toFixed(0)}%）`),b)}
+ else $('quota').append(el('div','mute','Google Drive 空间：流水线运行一次后显示'));
+ const L=list();$('n').textContent=`${L.length} 部，已勾选 ${sel.size}`;
+ $('tb').replaceChildren(...L.map(j=>{const r=el('tr','j'),k=el('input');k.type='checkbox';k.checked=sel.has(j.key);k.setAttribute('aria-label','勾选 '+j.key);
+  k.onclick=e=>{e.stopPropagation();k.checked?sel.add(j.key):sel.delete(j.key);$('n').textContent=`${L.length} 部，已勾选 ${sel.size}`};
+  const td=(...x)=>{const t=el('td');t.append(...x);r.append(t);return t};td(k);td(j.key);td(j.name+(j.keep?' 📌':''));
+  td(el('span','s '+j.status,j.label+(j.paused?'（暂停）':'')));td(el('div','',j.title||''),el('div','err',j.error||''));
+  const u=safe(j.studio);if(u){const a=el('a','','打开');a.href=u;a.target='_blank';a.rel='noopener';a.onclick=e=>e.stopPropagation();td(a)}else td('');
+  r.onclick=()=>detail(j.key);return r}));
+}
+async function detail(k){open=k;const x=await call('detail',k),j=x.job,d=$('det'),m=j.research||{},R=x.rights;d.replaceChildren();
+ const h=el('div','row');h.append(el('b','',`${k} ${j.name||j.folder}`),el('span','s '+j.status,x.label));for(const [a,t] of OPS){const b=el('button','b',t);b.onclick=()=>doOp(a,[k]);h.append(b)}
+ const c=el('button','b','关闭');c.onclick=()=>{open=null;d.replaceChildren()};h.append(c);d.append(h);
+ const g=el('div','imgs');for(const [s,t] of [[x.poster,'原始海报'],[x.thumb,'新封面']])if(s){const f=el('figure');f.style.margin=0;const i=el('img');i.src=s;i.alt=t;f.append(i,el('div','mute',t));g.append(f)}d.append(g);
+ const l=el('dl'),row=(t,v)=>{if(v===undefined||v===null||v==='')return;l.append(el('dt','',t),el('dd','',typeof v=='boolean'?(v?'是':'否'):Array.isArray(v)?v.join('\n'):String(v)))};
+ row('标题',j.title&&`${j.title}（${j.title_mode}，${j.title.length} 字）`);row('简介',j.description);row('简介来源',j.synopsis_from);row('封面来源',j.poster);row('封面已设置',j.thumb_set);
+ row('集数',j.episodes&&`${j.episodes} 集${j.finished?'，已完结':''}`);row('成品',j.seconds&&`${j.width}×${j.height}，${(j.seconds/60).toFixed(0)} 分钟，${GB(j.size)}`);row('提示',j.notes&&j.notes.length?j.notes:'');
+ row('面向儿童',j.kids===null?'未申报（'+j.kids_reason+'）':j.kids===undefined?'':(j.kids?'是':'否')+'（'+j.kids_reason+'）');
+ row('百度路径',j.path);row('Drive 文件',j.video_path);row('Video ID',j.video_id);row('隐私状态',j.privacy);row('YouTube 处理',j.yt_status);row('永久保留',!!j.keep);
+ row('授权状态',j.rights);row('版权方',R['版权方']);row('授权证明',R['授权证明']);row('授权价格',R['授权价格']);row('到期日',R['到期日']);
+ if(j.research){row('国内发行',m.release_date);row('国内热度',m.domestic_heat);row('是否完结',m.finished);row('YouTube 同剧',m.youtube_same);row('同剧影片',(m.same_videos||[]).map(v=>`${v.title}｜${v.views.toLocaleString()} 次｜${v.channel}`));row('同类播放中位数',typeof m.rival_median_views=='number'?m.rival_median_views.toLocaleString():m.rival_median_views);row('来源',(m.sources||[]).concat(m.date))}
+ row('错误',j.error);row('记录',(j.log||[]).slice(-12));d.append(l);
+ const n=el('textarea');n.rows=2;n.cols=50;n.value=j.note||'';n.placeholder='跟进事项';n.setAttribute('aria-label','跟进事项');const s=el('button','b','保存跟进事项');s.onclick=()=>act('note',[k],{text:n.value});const w=el('div','row');w.append(n,s);d.append(w);
+}
+async function load(){try{D=await call('data');draw()}catch(e){$('when').textContent='连线中断，请重新运行上面的格子'}}
+$('q').oninput=draw;$('all').onclick=()=>{const L=list();L.every(j=>sel.has(j.key))?L.forEach(j=>sel.delete(j.key)):L.forEach(j=>sel.add(j.key));draw()};
+$('r-go').onclick=()=>{if(!$('r-ok').checked)return say('⚠ 请先勾选确认');if(!$('r-which').value.trim())return say('⚠ 请填编号');act('rights',$('r-which').value,{'视频授权':'已确认','海报授权':'已确认','版权方':$('r-owner').value,'授权证明':$('r-proof').value,'到期日':$('r-end').value,'授权价格':$('r-price').value})};
+$('r-no').onclick=()=>$('r-which').value.trim()?act('rights',$('r-which').value,{'视频授权':'未确认','海报授权':'未确认'}):say('⚠ 请填编号');
+load();setInterval(()=>{if(document.visibilityState=='visible')load()},30000);
+})();
+</script>

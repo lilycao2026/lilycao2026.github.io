@@ -23,6 +23,10 @@ class NoRoom(Stop):
     pass
 
 
+class Offline(Stop):
+    """登录失效、限流、断网：继续做下一部也没用。"""
+
+
 def app_key():
     if not APP:
         import importlib.util
@@ -38,14 +42,22 @@ def oauth(**k):
 
 def get(path, **k):
     for n in range(6):
-        r = requests.get(API + path, params={**k, "access_token": TOKEN}, headers=UA, timeout=40).json()
+        try:
+            r = requests.get(API + path, params={**k, "access_token": TOKEN}, headers=UA, timeout=40).json()
+        except (requests.RequestException, ValueError):  # 不打印原文，网址里带登录信息
+            if n == 5:
+                raise Offline("一直连不上百度，过几分钟再运行") from None
+            time.sleep(min(30, 2 ** n))
+            continue
+        if r.get("errno") in (-6, 110, 111):
+            raise Offline("百度登录失效，请重新运行并登录")
         if r.get("errno") == 31034:  # 太频繁，等一下
             time.sleep(5 * (n + 1))
             continue
         if r.get("errno"):
             raise Stop(f"百度返回错误，请截图发给 Claude：{r}")
         return r
-    raise Stop("百度说访问太频繁，过几分钟再运行")
+    raise Offline("百度说访问太频繁，过几分钟再运行")
 
 
 def save_login(t):
@@ -206,7 +218,8 @@ def download(files, folder):
     lost = [f["server_filename"] for f in files if f["fs_id"] not in url]
     if lost:
         raise Stop(f"百度没给下载地址：{lost[:5]}")
-    if shutil.disk_usage(folder).free < total * 2.5:
+    have = sum(p.stat().st_size for f in files for p in [folder / f["server_filename"]] if p.exists())
+    if shutil.disk_usage(folder).free < total * 2.5 - have:
         raise Stop("云端空间不够装这部剧")
     t0, done, bad = time.time(), 0, []
     with ThreadPoolExecutor(4) as ex:

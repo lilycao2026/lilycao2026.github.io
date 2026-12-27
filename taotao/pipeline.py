@@ -1,0 +1,464 @@
+"""总流程：清单 → 授权 → 下载 → 拼接 → 质检 → 标题/简介/封面 → Private 上传 → 设封面 → 归档 → 下一部。"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import video_joiner as vj
+from . import ItemError, SystemPause, cover, episodes, gdrive, meta, research, store as st
+from .sources import fingerprint
+from .youtube import SessionGone, Unclear
+
+STAGES = [1, 3, 10, 30]
+MAX_ATTEMPTS = 3
+RESEARCH_PER_RUN = 60  # 搜索次数；YouTube 每天默认 100 次
+
+
+def md5(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        while b := f.read(8 << 20):
+            h.update(b)
+    return h.hexdigest()
+
+
+class Pipeline:
+    def __init__(self, store, source, yt, drive, work, premium=False, ask=None):
+        self.store, self.source, self.yt, self.drive = store, source, yt, drive
+        self.work, self.premium, self.ask = Path(work), premium, ask
+        self.searches, self.rivals = RESEARCH_PER_RUN, {}
+        self.work.mkdir(parents=True, exist_ok=True)
+
+    # ---------- 准备 ----------
+    def prepare(self):
+        self.store.apply_commands()
+        titles = self.source.titles()
+        self.store.register(titles)
+        self.store.sync_rights()
+        self.legacy()
+        self.recover()
+        self.sync_youtube()
+        self.gate()
+        print(f"清单里一共 {len(titles)} 部")
+
+    def legacy(self):
+        """以前用 upload.ipynb 传过的（已上传.json）按编号认领，不再重传。"""
+        f = self.store.box / "已上传.json"
+        try:
+            old = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+        except ValueError:
+            old = {}
+        for name, vid in old.items():
+            m = re.match(r"0*(\d+)(?=[_.\s\-]|$)", name)
+            j = self.store.jobs.get(f"{int(m[1]):03d}") if m else None
+            if j and not j.get("video_id") and vid not in j.get("old_video_ids", []):
+                self.store.update(j, "review", f"以前已经传过（{name.split('|')[0]}），不再重传", video_id=vid,
+                                  legacy=True, uploaded_at=st.now(),
+                                  studio=f"https://studio.youtube.com/video/{vid}/edit")
+
+    def recover(self):
+        """上次断线停在半路的，改回可以接着做的状态。"""
+        for j in self.store.jobs.values():
+            if j["status"] in ("downloading", "merging", "ready", "uploading") and not j.get("video_id"):
+                j["status"] = "queued"
+            elif j.get("video_id") and j["status"] not in (*st.UPLOADED, "failed"):
+                j["status"] = "review"
+        self.store.save()
+
+    def gate(self):
+        rows = self.store.rights()
+        for k, j in self.store.jobs.items():
+            if j["status"] in ("queued", "rights"):
+                ok, why = self.store.allowed(rows.get(k))
+                j["status"], j["rights"] = ("queued" if ok else "rights"), why
+            elif j.get("status") != "duplicate":
+                j["rights"] = self.store.allowed(rows.get(k))[1]
+            j["name"] = meta.clean_name(j["folder"])
+        self.store.save()
+
+    def sync_youtube(self):
+        """以 YouTube 实际状态为准：公开了、被拒了、被删了都更新到队列。"""
+        have = {j["video_id"]: j for j in self.store.jobs.values() if j.get("video_id")}
+        if not have:
+            return
+        got = self.yt.videos(list(have))
+        for vid, j in have.items():
+            v = got.get(vid)
+            if not v:
+                if not j.get("gone"):
+                    self.store.update(j, "failed", "YouTube 上找不到这个视频", gone=True,
+                                      error="YouTube 上找不到这个视频（可能已删除）。按 Retry 会重新上传")
+                continue
+            s = v["status"]
+            j["yt_status"], j["privacy"] = s.get("uploadStatus"), s.get("privacyStatus")
+            if s.get("uploadStatus") in ("failed", "rejected"):
+                why = s.get("rejectionReason") or s.get("failureReason") or "未知"
+                if j["status"] != "failed":
+                    self.store.update(j, "failed", f"YouTube 处理失败：{why}", error=f"YouTube：{s['uploadStatus']} / {why}")
+            elif s.get("privacyStatus") == "public" and j["status"] in ("review", "cleared"):
+                self.move(j, "public")
+                self.store.update(j, "public", "已公开", public_since=v["snippet"].get("publishedAt") or st.now())
+        self.store.save()
+
+    # ---------- 归档 ----------
+    def move(self, j, where):
+        """在 Drive 里挪到对应文件夹；标记永久保留的一律放 04。"""
+        if not j.get("video_path"):
+            return
+        old = self.store.box / j["video_path"]
+        new = self.store.dir["keep" if j.get("keep") else where] / old.name
+        if old.is_file() and old != new:
+            os.replace(old, new)
+            j["video_path"] = str(new.relative_to(self.store.box))
+
+    def tidy(self):
+        for j in self.store.jobs.values():
+            if j.get("video_path"):
+                self.move(j, {"review": "review", "claim": "review", "cleared": "review", "public": "public"}
+                          .get(j["status"], "ready"))
+        self.store.save()
+
+    # ---------- 单部 ----------
+    def one(self, j):
+        key, rows = j["key"], self.store.rights()
+        row = rows.get(key)
+        ok, why = self.store.allowed(row)
+        if not ok:
+            if j.get("video_id"):
+                raise ItemError(f"已上传，但授权有问题：{why}")
+            self.store.update(j, "rights", why, rights=why)
+            return "rights"
+        if not j.get("video_id"):
+            self.adopt(j, fresh=False)
+        local = None
+        if not j.get("video_id"):
+            local = self.produce(j)
+            self.package(j, row, local)
+            ok, why = self.store.allowed(self.store.rights().get(key))  # 上传前再查一次
+            if not ok:
+                self.store.update(j, "rights", why, rights=why)
+                return "rights"
+            self.upload(j, local)
+        elif not j.get("thumb") and not j.get("legacy"):
+            self.package(j, row, self.local(j))
+        self.thumbnail(j)
+        self.verify(j)
+        if j["status"] not in ("claim", "cleared", "public"):
+            j["status"] = "review"
+        self.move(j, "public" if j["status"] == "public" else "review")
+        self.store.update(j, note="完成，等你在 Studio 核对版权后公开", error=None, attempts=0)
+        self.drive.purge(self.store.dir["work"] / key)
+        shutil.rmtree(self.work / key, ignore_errors=True)
+        return "done"
+
+    def adopt(self, j, fresh):
+        vid = self.yt.find("taotao-" + j["key"], fresh)
+        if vid and vid not in j.get("old_video_ids", []):
+            print("  频道里已经有这一部，直接认领，不重传")
+            self.store.update(j, "review", "在频道里找到已上传的视频，直接认领", video_id=vid, session=None,
+                              studio=f"https://studio.youtube.com/video/{vid}/edit", uploaded_at=st.now())
+            return True
+        return False
+
+    def local(self, j):
+        p = self.store.box / j["video_path"] if j.get("video_path") else None
+        return p if p and p.is_file() and p.stat().st_size == j.get("size") else None
+
+    def scan(self, j):
+        found = self.source.scan(j)
+        plan = episodes.arrange(found["videos"], j["folder"])
+        row = self.store.rights().get(j["key"], {})
+        v = row.get("完结", "").lower()
+        if v in st.YES or v in st.NO:
+            plan["finished"] = v in st.YES
+        files = plan["files"]
+        self.store.update(j, episodes=plan["episodes"], last=plan["last"], declared=plan["declared"],
+                          finished=plan["finished"], notes=plan["notes"],
+                          source_files=[[f["name"], f["size"]] for f in files])
+        return found, files
+
+    def produce(self, j):
+        """得到质检过的完整 MP4，并在 Drive 02_待上传 存一份。"""
+        done = self.local(j)
+        if done and j.get("md5") == md5(done):
+            print("  成品已经做好，直接用")
+            self.scan(j)
+            return done
+        found, files = self.scan(j)
+        total, print_ = sum(f["size"] for f in files), fingerprint(files)
+        print(f"  {len(files)} 个视频，{total / 1e6:.0f} MB" + "".join(f"\n  ⚠ {n}" for n in j["notes"]))
+        gdrive.ensure_room(self.store, self.drive, self.source, self.yt, int(total * 1.05))
+        self.store.update(j, "downloading", "开始下载")
+        box, clips = self.work / j["key"], []
+        dirs = {d: box / f"src{n}" for n, d in enumerate(dict.fromkeys(f.get("dir", "") for f in files))}
+        for attempt in (1, 2):
+            for d, folder in dirs.items():
+                self.source.fetch([f for f in files if f.get("dir", "") == d], folder)
+            clips = [dirs[f.get("dir", "")] / f["name"] for f in files]
+            bad = self.broken(clips)
+            if not bad:
+                break
+            for c in bad:
+                c.unlink(missing_ok=True)
+            if attempt == 2:
+                raise ItemError("文件损坏，重新下载后仍然损坏：" + "、".join(c.name for c in bad[:5]))
+            print(f"  {len(bad)} 个文件损坏，重新下载")
+        self.store.update(j, "merging", "开始拼接")
+        out = box / f"{j['key']}.mp4"
+        try:
+            seconds = vj.merge(clips, out, self.store.dir["work"] / j["key"])
+        except vj.JobError as e:
+            raise ItemError(str(e)) from None
+        info = vj.probe(out)
+        if seconds > vj.YT_MAX_SECONDS or out.stat().st_size > vj.YT_MAX_BYTES:
+            raise ItemError(f"超过 YouTube 上限（12 小时 / 256 GB）：{vj.hms(seconds)}")
+        dest = self.store.dir["ready"] / f"{j['key']}.mp4"
+        self.copy(out, dest)
+        digest = md5(out)
+        if digest != j.get("md5"):
+            j["session"] = None  # 文件变了，旧的上传进度不能接着用
+        self.store.update(j, "ready", f"拼好了，全长 {vj.hms(seconds)}", md5=digest, size=out.stat().st_size,
+                          seconds=round(seconds), width=info["w"], height=info["h"], fingerprint=print_,
+                          video_path=str(dest.relative_to(self.store.box)))
+        for folder in dirs.values():
+            shutil.rmtree(folder, ignore_errors=True)
+        return out
+
+    @staticmethod
+    def broken(clips):
+        bad = []
+        for c in clips:
+            try:
+                vj.check_complete(vj.probe(c))
+            except vj.JobError:
+                bad.append(c)
+        return bad
+
+    @staticmethod
+    def copy(src, dest):
+        tmp = dest.with_name(dest.name + ".复制中")
+        try:
+            shutil.copyfile(src, tmp)
+        except OSError as e:
+            tmp.unlink(missing_ok=True)
+            raise SystemPause(f"存到 Drive 失败，可能空间不够：{e.strerror}") from None
+        if tmp.stat().st_size != src.stat().st_size:
+            raise SystemPause("存到 Drive 时不完整，可能空间不够")
+        os.replace(tmp, dest)
+
+    # ---------- 资料 ----------
+    def research(self, j, row, synopsis=""):
+        old = j.get("research")
+        if old and not old.get("errors"):
+            return old
+        r = research.investigate(j["name"], meta.genres(j["name"], synopsis), self.yt, self.rivals, row,
+                                 j.get("episodes"), bool(j.get("finished")), max_search=min(2, self.searches))
+        self.searches = 0 if r.pop("quota_out", False) else self.searches - r["searches"]
+        self.store.update(j, research=r)
+        return r
+
+    def package(self, j, row, video):
+        found, folder = self.source.scan(j), self.work / j["key"] / "资料"
+        text = meta.clean_synopsis(row.get("剧情简介"))
+        origin = "授權清單" if text else ""
+        if not text:
+            notes = [f for f in found["texts"] if re.search(r"简介|剧情|介绍|簡介", f["name"]) and f["size"] < 50_000]
+            if notes:
+                self.source.fetch(notes[:1], folder)
+                raw = (folder / notes[0]["name"]).read_bytes()
+                try:
+                    text = meta.clean_synopsis(raw.decode("utf-8-sig"))
+                except UnicodeDecodeError:
+                    text = meta.clean_synopsis(raw.decode("gb18030", "replace"))
+                origin = "素材自帶簡介" if text else ""
+        r = self.research(j, row, text)
+        if not text and r["synopsis"] != research.U:
+            text, origin = r["synopsis"], "百度百科"
+        tags = meta.genres(j["name"], text)
+        title = self.premium and meta.premium_title(j["name"], j, tags, text, r["rival_titles"], self.ask)
+        kids, why = meta.made_for_kids(j["name"], text, row.get("面向儿童"))
+        self.store.update(j, title=title or meta.title(j["name"], j, tags), title_mode="精品" if title else "快速",
+                          description=meta.description(j["name"], j, tags, text, row["版权方"], authorized=True),
+                          tags=meta.video_tags(j["name"], tags, "taotao-" + j["key"]), synopsis_from=origin or "无（基础简介）",
+                          kids=kids, kids_reason=why)
+        self.make_cover(j, found["images"], video, folder)
+        print(f"  标题：{j['title']}\n  封面：{j['poster']}")
+
+    def make_cover(self, j, images, video, folder):
+        files, poster, origin = cover.pick_file(images), None, ""
+        got = []
+        for n, f in enumerate(files):
+            try:
+                self.source.fetch([f], folder / f"img{n}")
+                got.append(folder / f"img{n}" / f["name"])
+            except ItemError:
+                continue
+        poster = cover.pick_poster(got)
+        if poster:
+            origin = f"原始海报：{poster.name}"
+        else:
+            if not video:
+                raise ItemError("没有海报，成品也不在，做不了封面")
+            poster = folder / "画面.jpg"
+            poster.parent.mkdir(parents=True, exist_ok=True)
+            origin = f"视频画面：{vj.hms(cover.best_frame(video, poster))}"
+        where = self.store.dir["log"] / "封面"
+        out = cover.make(poster, j["name"], j, where / f"{j['key']}.jpg")
+        keep = where / f"{j['key']}_原图.jpg"
+        cover.load(poster).save(keep, quality=90)
+        self.store.update(j, thumb=str(out.relative_to(self.store.box)), poster=origin,
+                          poster_path=str(keep.relative_to(self.store.box)), thumb_set=False)
+
+    # ---------- 上传 ----------
+    def upload(self, j, path):
+        status = {"privacyStatus": "private"}
+        if j["kids"] is not None:
+            status["selfDeclaredMadeForKids"] = j["kids"]
+        body = {"snippet": {"title": j["title"], "description": j["description"], "tags": j["tags"],
+                            "categoryId": "1", "defaultLanguage": "zh-TW"},
+                "status": status}
+        shown = [-1]
+
+        def progress(done, size):
+            if done * 20 // size != shown[0]:
+                shown[0] = done * 20 // size
+                print(f"\r  上传 {done * 100 // size}%", end="", flush=True)
+        for _ in range(2):
+            if not j.get("session"):
+                # 开新会话之前，一定先看频道里是不是已经有了
+                if self.adopt(j, fresh=True):
+                    return
+                if j.get("last_sent"):
+                    j["unclear"] = True
+                    raise Unclear("上次上传的结果不明：最后一段已发出，但频道里没找到。请打开 Studio 看一眼，确认没有再按 Retry")
+                self.store.update(j, "uploading", "开始上传", session=self.yt.start(path, body), last_sent=False)
+            else:
+                self.store.update(j, "uploading", "接着上次的进度上传")
+            try:
+                v = self.yt.send(path, j["session"], lambda: self.store.update(j, last_sent=True), progress)
+            except SessionGone:
+                self.store.update(j, session=None, note="上传会话过期")
+                continue
+            print()
+            if not v.get("id"):
+                raise Unclear("YouTube 没有返回 Video ID")
+            self.store.update(j, "review", f"上传成功 {v['id']}", video_id=v["id"], session=None, last_sent=False,
+                              studio=f"https://studio.youtube.com/video/{v['id']}/edit", uploaded_at=st.now())
+            return
+        raise ItemError("上传会话连续过期，请 Retry")
+
+    def thumbnail(self, j):
+        if j.get("thumb_set") or not j.get("thumb") or j.get("legacy"):
+            return
+        got = self.yt.thumbnail(j["video_id"], self.store.box / j["thumb"])
+        self.store.update(j, note="封面已设置", thumb_set=True,
+                          thumb_url=(got.get("maxres") or got.get("high") or got.get("default") or {}).get("url"))
+
+    def verify(self, j):
+        """重新向 YouTube 查一次，确认视频真的在、而且是 Private。"""
+        v = self.yt.videos([j["video_id"]]).get(j["video_id"])
+        if not v:
+            raise ItemError(f"上传后查不到视频 {j['video_id']}，请到 Studio 核实")
+        j["privacy"], j["yt_status"] = v["status"].get("privacyStatus"), v["status"].get("uploadStatus")
+        j["verified_at"] = st.now()
+
+    # ---------- 整批 ----------
+    def todo(self, jobs):
+        def need(j):
+            if j.get("paused") or j.get("archived") or j["status"] in ("duplicate", "claim", "cleared", "public"):
+                return False
+            if j["status"] == "review":
+                return not j.get("legacy") and not (j.get("thumb_set") and j.get("verified_at"))
+            return not j.get("missing")
+        return [j for j in jobs if need(j)]
+
+    def rank(self, jobs):
+        """先接着做半成品，再按调查结果排；同分按编号。"""
+        rows = self.store.rights()
+        for j in jobs:
+            if self.searches <= 0:
+                break
+            if j["status"] == "queued" and not j.get("research"):
+                self.research(j, rows.get(j["key"], {}))
+        return sorted(jobs, key=lambda j: (not (j.get("session") or j.get("video_path") or j.get("video_id")),
+                                           -research.score(j), j["key"]))
+
+    def stage(self):
+        """ALL 模式按 1→3→10→30→全部 放量；进度存在队列里，断线后接着数。"""
+        done, s = sum(1 for j in self.store.jobs.values() if j.get("verified_at")), 0
+        for n, size in enumerate(STAGES, 1):
+            s += size
+            if done < s:
+                return n, size
+        return len(STAGES) + 1, None
+
+    def run(self, text):
+        """返回 {done, failed, rights, paused}。"""
+        out = {"done": [], "failed": [], "rights": [], "paused": None}
+        self.store.data["pause"] = None
+        try:
+            self.prepare()
+            whole = text.strip().upper() in ("ALL", "全部")
+            retry = text.strip().upper() in ("RETRY", "重试")
+            jobs = self.store.select(text)
+            for j in jobs:  # 指明要做的一定重试；ALL 模式每部最多自动试 3 次
+                if j["status"] == "failed" and not j.get("gone") and not j.get("unclear") \
+                        and j.get("yt_status") not in ("failed", "rejected") \
+                        and (not whole or j.get("attempts", 0) < MAX_ATTEMPTS):
+                    j["status"] = "review" if j.get("video_id") else "queued"
+                    if not whole:
+                        j["attempts"] = 0
+            self.gate()
+            out["rights"] = [j["key"] for j in jobs if j["status"] == "rights"]
+            jobs = [j for j in self.todo(jobs) if j["status"] not in ("rights", "failed")]
+            if whole:
+                jobs = self.rank(jobs)
+            print(f"本次要做 {len(jobs)} 部；等授权 {len(out['rights'])} 部" + ("（重试失败的）" if retry else ""))
+            number, _ = self.stage()
+            misses = 0
+            for n, j in enumerate(jobs, 1):
+                if self.store.apply_commands():
+                    raise SystemPause("你在管理页按了「全部暂停」")
+                if j.get("paused") or j.get("archived"):
+                    continue
+                if whole:
+                    now, size = self.stage()
+                    if now != number:
+                        print(f"\n✅ 第 {number} 批通过，自动进入第 {now} 批" + (f"（{size} 部）" if size else "（全部剩余）"))
+                        number, misses = now, 0
+                    self.store.data["stage"] = {"now": now, "size": size, "failed": misses}
+                print(f"\n━━━ {n}/{len(jobs)}　{j['key']} {j['name']} ━━━", flush=True)
+                try:
+                    out["rights" if self.one(j) == "rights" else "done"].append(j["key"])
+                except (ItemError, vj.JobError, OSError) as e:
+                    if isinstance(e, OSError) and e.errno in (28, 122):
+                        raise SystemPause("磁盘或 Drive 写满了") from None
+                    print("  ❌", e)
+                    misses += 1
+                    self.store.update(j, "failed", f"失败：{e}", error=str(e)[:800], attempts=j.get("attempts", 0) + 1)
+                    out["failed"].append(j["key"])
+                    shutil.rmtree(self.work / j["key"], ignore_errors=True)
+                    size = self.stage()[1]
+                    if whole and misses > max(2, (size or 60) // 3):
+                        raise SystemPause(f"这一批失败太多（{misses} 部），先停下。请看错误原因，修好后再点 Start") from None
+            self.tidy()
+        except SystemPause as e:
+            out["paused"] = str(e)
+            self.store.data["pause"] = {"reason": str(e), "time": st.now()}
+            print("\n⏸ 已暂停，进度已保存：", e)
+        self.recover()
+        try:
+            self.store.data["quota"] = dict(zip(("used", "total"), self.drive.quota()))
+        except SystemPause:
+            pass
+        self.store.data["last_run"] = {"time": st.now(), "select": text, "channel": getattr(self, "channel", None),
+                                       **{k: out[k] for k in ("done", "failed", "rights")}}
+        self.store.save()
+        print(f"\n━━━ 本次结束：成功 {len(out['done'])}，失败 {len(out['failed'])}，等授权 {len(out['rights'])} ━━━")
+        for k in out["failed"]:
+            print(f"  {k}：{self.store.jobs[k].get('error')}")
+        return out
