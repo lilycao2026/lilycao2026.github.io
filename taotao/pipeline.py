@@ -35,6 +35,10 @@ class Ahead:
         try:
             files = episodes.arrange(source.scan(job)["videos"], job["folder"])["files"]
             dirs = places(files, box)
+            total = sum(f["size"] for f in files)
+            # Leave room for the foreground job and avoid speculative disk exhaustion.
+            if shutil.disk_usage(box.parent).free < total * 3 + (2 << 30):
+                return
             for d, folder in dirs.items():
                 if self.stop.is_set():
                     return
@@ -88,6 +92,7 @@ class Pipeline:
         self.store, self.source, self.yt, self.drive = store, source, yt, drive
         self.work, self.premium, self.ask = Path(work), premium, ask
         self.searches, self.rivals = RESEARCH_PER_RUN, {}
+        self._scan_cache = {}
         self.work.mkdir(parents=True, exist_ok=True)
         self.ahead, self.queue, self.cpu = None, [], threading.Lock()
 
@@ -218,6 +223,8 @@ class Pipeline:
                 break
             print(f"  云端硬盘不够，删掉 {d.name} 上次失败留下的临时文件")
             shutil.rmtree(d, ignore_errors=True)
+        if shutil.disk_usage(self.work).free + own < need:
+            raise SystemPause("本机硬盘空间不足，保留现有素材，暂停处理")
 
     # ---------- 单部 ----------
     def one(self, j):
@@ -240,7 +247,9 @@ class Pipeline:
                 self.store.update(j, "rights", why, rights=why)
                 return "rights"
             self.look_ahead()
+            started = time.monotonic()
             self.upload(j, local)
+            print(f"  YouTube 上传阶段耗时 {time.monotonic() - started:.1f}s", flush=True)
         elif not j.get("thumb") and not j.get("legacy"):
             self.package(j, row, self.local(j))
         self.thumbnail(j)
@@ -268,6 +277,7 @@ class Pipeline:
 
     def scan(self, j):
         found = self.source.scan(j)
+        self._scan_cache[j["key"]] = found
         plan = episodes.arrange(found["videos"], j["folder"])
         row = self.store.rights().get(j["key"], {})
         v = row.get("完结", "").lower()
@@ -302,11 +312,16 @@ class Pipeline:
             return self.finished(j, out, ahead[1], print_, dirs)
         self.make_space(j["key"], total * 3)
         verified = {}
+        download_seconds = check_seconds = 0.0
         for attempt in (1, 2):
+            started = time.monotonic()
             for d, folder in dirs.items():
                 self.source.fetch([f for f in files if f.get("dir", "") == d], folder)
             clips = [dirs[f.get("dir", "")] / f["name"] for f in files]
+            download_seconds += time.monotonic() - started
+            started = time.monotonic()
             bad = self.broken(clips, verified)
+            check_seconds += time.monotonic() - started
             if not bad:
                 break
             for c in bad:
@@ -314,13 +329,16 @@ class Pipeline:
             if attempt == 2:
                 raise ItemError("文件损坏，重新下载后仍然损坏：" + "、".join(c.name for c in bad[:5]))
             print(f"  {len(bad)} 个文件损坏，重新下载")
+        print(f"  耗时：下载 {download_seconds:.1f}s，素材质检 {check_seconds:.1f}s", flush=True)
         self.store.update(j, "merging", "开始拼接")
+        started = time.monotonic()
         try:
             with self.cpu:
                 self.look_ahead()
                 seconds = vj.merge(clips, out, self.store.dir["work"] / j["key"], verified=verified)
         except vj.JobError as e:
             raise ItemError(str(e)) from None
+        print(f"  拼接及成品质检耗时 {time.monotonic() - started:.1f}s", flush=True)
         return self.finished(j, out, seconds, print_, dirs)
 
     def finished(self, j, out, seconds, print_, dirs):
@@ -329,7 +347,10 @@ class Pipeline:
         if seconds > vj.YT_MAX_SECONDS or out.stat().st_size > vj.YT_MAX_BYTES:
             raise ItemError(f"超过 YouTube 上限（12 小时 / 256 GB）：{vj.hms(seconds)}")
         dest = self.store.dir["ready"] / f"{j['key']}.mp4"
+        started = time.monotonic()
         digest = self.copy(out, dest)
+        elapsed = max(.001, time.monotonic() - started)
+        print(f"  Drive 归档 {elapsed:.1f}s，{out.stat().st_size / 1e6 / elapsed:.1f} MB/s", flush=True)
         if digest != j.get("md5"):
             j["session"] = None  # 文件变了，旧的上传进度不能接着用
         self.store.update(j, "ready", f"拼好了，全长 {vj.hms(seconds)}", md5=digest, size=out.stat().st_size,
@@ -397,7 +418,10 @@ class Pipeline:
         return r
 
     def package(self, j, row, video):
-        found, folder = self.source.scan(j), self.work / j["key"] / "资料"
+        found = self._scan_cache.pop(j["key"], None)
+        if found is None:
+            found = self.source.scan(j)
+        folder = self.work / j["key"] / "资料"
         text = meta.clean_synopsis(row.get("剧情简介"))
         origin = "授權清單" if text else ""
         if not text:
