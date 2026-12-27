@@ -17,6 +17,7 @@ from .youtube import SessionGone, Unclear
 
 STAGES = [1, 3, 10, 30]
 MAX_ATTEMPTS = 3
+AHEAD = 2  # 后台提前准备几部：一部拼接，一部下载
 RESEARCH_PER_RUN = 60  # 搜索次数；YouTube 每天默认 100 次
 
 
@@ -24,8 +25,10 @@ class Ahead:
     """在后台先下载并拼好下一部。不碰任务队列和 Drive；失败了也没关系，轮到那一部时会正常再做一次。
     需要全部重新转码的不在后台做，留给正式流程（那边断线可以续）。"""
 
-    def __init__(self, source, job, box, cpu):
+    def __init__(self, source, job, box, cpu, before=None):
+        """before：排在前面的那一份。等它下完才开始下，等它拼完才开始拼。"""
         self.key, self.loud, self.stop = job["key"], threading.Event(), threading.Event()
+        self.before, self.downloaded = before, threading.Event()
         self.result = None  # 拼好了才有：(素材指纹, 秒数)
         self.thread = threading.Thread(target=self._run, args=(source, dict(job), box, cpu), daemon=True)
         self.thread.start()
@@ -33,12 +36,20 @@ class Ahead:
     def _run(self, source, job, box, cpu):
         vj._here.show = self.loud.is_set
         try:
+            while self.before and not self.before.downloaded.wait(.2):
+                if self.stop.is_set():
+                    return
             files = episodes.arrange(source.scan(job)["videos"], job["folder"])["files"]
             dirs = places(files, box)
             for d, folder in dirs.items():
                 if self.stop.is_set():
                     return
                 source.fetch([f for f in files if f.get("dir", "") == d], folder, show=self.loud.is_set, stop=self.stop)
+            self.downloaded.set()
+            while self.before and self.before.thread.is_alive():
+                if self.stop.wait(.2):
+                    return
+            self.before = None
             while not cpu.acquire(timeout=.2):  # 等前一部拼完，不抢 CPU
                 if self.stop.is_set():
                     return
@@ -52,6 +63,8 @@ class Ahead:
                 cpu.release()
         except Exception:
             pass
+        finally:
+            self.downloaded.set()  # 失败了也要放行后面的
 
     def finish(self):
         """轮到这一部了：开始显示进度，等它做完。"""
@@ -60,14 +73,19 @@ class Ahead:
         self.loud.set()
         self.thread.join()
 
-    def cancel(self):
-        """只在主线程没有跑 ffmpeg 时调用，所以可以放心结束所有 ffmpeg。"""
-        self.stop.set()
-        vj.halt(True)
-        try:
-            self.thread.join()
-        finally:
-            vj.halt(False)
+
+def stop_all(aheads):
+    """停掉全部后台任务。只在主线程没有跑 ffmpeg 时调用，所以可以放心结束所有 ffmpeg。"""
+    if not aheads:
+        return
+    for a in aheads:
+        a.stop.set()
+    vj.halt(True)
+    try:
+        for a in aheads:
+            a.thread.join()
+    finally:
+        vj.halt(False)
 
 
 def places(files, box):
@@ -89,7 +107,8 @@ class Pipeline:
         self.work, self.premium, self.ask = Path(work), premium, ask
         self.searches, self.rivals = RESEARCH_PER_RUN, {}
         self.work.mkdir(parents=True, exist_ok=True)
-        self.ahead, self.queue, self.cpu = None, [], threading.Lock()
+        self.aheads, self.queue, self.cpu = [], [], threading.Lock()
+        self.known = {}
 
     # ---------- 准备 ----------
     def prepare(self):
@@ -182,31 +201,39 @@ class Pipeline:
 
     # ---------- 提前做下一部 ----------
     def look_ahead(self):
-        """这一部下载完了：趁拼接和上传，先下载下一部；这一部拼完后再接着拼下一部。"""
-        if self.ahead:
-            return
+        """这一部下载完了：趁拼接和上传，后台依次准备后面几部。
+        下载始终只有一处，拼接也只有一处，所以最多是：这部上传、下一部拼接、再下一部下载。"""
         rows = self.store.rights()
         for j in self.queue:
+            if len(self.aheads) >= AHEAD:
+                return
+            if j["key"] in [a.key for a in self.aheads]:
+                continue
             if j["status"] == "queued" and not j.get("video_id") and not j.get("paused") and not j.get("archived") \
                     and not self.local(j) and self.store.allowed(rows.get(j["key"]))[0]:
                 print(f"  同时在后台准备下一部：{j['key']} {j['name']}", flush=True)
-                self.ahead = Ahead(self.source, j, self.work / j["key"], self.cpu)
-                return
+                self.aheads.append(Ahead(self.source, j, self.work / j["key"], self.cpu,
+                                         self.aheads[-1] if self.aheads else None))
 
     def settle(self, key):
-        """开始下载之前，先等后台那份结束，保证同一时间只有一处在下载。后台已经拼好就返回 (指纹, 秒数)。"""
-        if not self.ahead:
-            return None
-        ahead, self.ahead = self.ahead, None
-        try:
-            if ahead.key == key:
-                ahead.finish()
-                return ahead.result
-        except BaseException:  # 用户按了停止
-            ahead.cancel()
-            raise
-        ahead.cancel()
+        """轮到 key 了：后台正好在做它，就等它做完，返回 (指纹, 秒数)，后面几部继续；
+        没有做成就把后台全停掉，由正式流程来做，保证同一时间只有一处在下载。"""
+        if self.aheads and self.aheads[0].key == key:
+            first = self.aheads[0]
+            try:
+                first.finish()
+            except BaseException:  # 用户按了停止
+                self.drop()
+                raise
+            if first.result:
+                self.aheads.pop(0)
+                return first.result
+        self.drop()
         return None
+
+    def drop(self):
+        old, self.aheads = self.aheads, []
+        stop_all(old)
 
     def make_space(self, key, need):
         """失败的剧会留着原片方便重试；本机硬盘不够时，从最早失败的开始删（百度原片不动）。"""
@@ -300,6 +327,7 @@ class Pipeline:
             self.store.update(j, "merging", "后台已经拼好")
             self.look_ahead()
             return self.finished(j, out, ahead[1], print_, dirs)
+        self.drop()
         self.make_space(j["key"], total * 3)
         verified = {}
         for attempt in (1, 2):
@@ -391,7 +419,7 @@ class Pipeline:
         if old and not old.get("errors"):
             return old
         r = research.investigate(j["name"], meta.genres(j["name"], synopsis), self.yt, self.rivals, row,
-                                 j.get("episodes"), bool(j.get("finished")), max_search=min(2, self.searches))
+                                 j.get("episodes"), bool(j.get("finished")), max_search=min(2, self.searches), known=self.known)
         self.searches = 0 if r.pop("quota_out", False) else self.searches - r["searches"]
         self.store.update(j, research=r)
         return r
@@ -514,11 +542,17 @@ class Pipeline:
     def rank(self, jobs):
         """先接着做半成品，再按调查结果排；同分按编号。"""
         rows = self.store.rights()
-        for j in jobs:
+        new = [j for j in jobs if j["status"] == "queued" and not j.get("research")][:max(0, self.searches)]
+        if new:
+            print(f"先查 {len(new)} 部的简介和热度，决定先做哪部…", flush=True)
+            self.known = research.baike_many([j["name"] for j in new])
+        for n, j in enumerate(new, 1):
             if self.searches <= 0:
                 break
-            if j["status"] == "queued" and not j.get("research"):
-                self.research(j, rows.get(j["key"], {}))
+            self.research(j, rows.get(j["key"], {}))
+            print(f"\r  已查 {n}/{len(new)}", end="", flush=True)
+        if new:
+            print()
         return sorted(jobs, key=lambda j: (not (j.get("session") or j.get("video_path") or j.get("video_id")),
                                            -research.score(j), j["key"]))
 
@@ -589,7 +623,7 @@ class Pipeline:
             print("\n⏸ 已暂停，进度已保存：", e)
         finally:
             self.queue = []
-            self.settle(None)
+            self.drop()
         self.recover()
         try:
             self.store.data["quota"] = dict(zip(("used", "total"), self.drive.quota()))

@@ -1,6 +1,7 @@
 """剧情与市场调查。查不到就写 Unknown，绝不编；失败不影响制作。"""
 import re
 import statistics
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
 import requests
@@ -25,14 +26,17 @@ def baike(name, get=requests.get):
             "url": r.get("url") or "https://baike.baidu.com/item/" + name}
 
 
-def investigate(name, tags, yt, cache, row=None, episodes=None, finished=False, get=requests.get, max_search=2):
+def investigate(name, tags, yt, cache, row=None, episodes=None, finished=False, get=requests.get, max_search=2, known=None):
+    """known：提前同时查好的百科结果 {剧名: 结果或异常}。"""
     row = row or {}
     out = {"name": name, "release_date": U, "domestic_heat": U, "finished": "是" if finished else U,
            "episodes": episodes or U, "synopsis": U, "genres": tags or U, "youtube_same": U, "same_videos": [],
            "rival_median_views": U, "rival_titles": [], "licensor": row.get("版权方") or U, "sources": [],
            "date": date.today().isoformat(), "errors": [], "searches": 0}
     try:
-        b = baike(name, get)
+        b = known[name] if known and name in known else baike(name, get)
+        if isinstance(b, Exception):
+            raise b
         if b:
             out.update(synopsis=b["synopsis"] or U, release_date=b["release_date"])
             out["sources"].append(b["url"])
@@ -65,6 +69,17 @@ def investigate(name, tags, yt, cache, row=None, episodes=None, finished=False, 
         except Exception as e:
             out["errors"].append(f"YouTube：{e}"[:200])
     return out
+
+
+def baike_many(names):
+    """同时查多部；单部出错就把异常留在结果里，不影响别的。"""
+    def one(name):
+        try:
+            return baike(name)
+        except Exception as e:
+            return e
+    with ThreadPoolExecutor(8) as ex:
+        return dict(zip(names, ex.map(one, names)))
 
 
 def score(job):

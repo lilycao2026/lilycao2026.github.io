@@ -108,7 +108,7 @@ def best_frame(video, out, samples=36):
     for n in range(samples):
         t = end * (n + .5) / samples
         r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", str(video), "-frames:v", "1",
-                            "-f", "image2pipe", "-c:v", "png", "-"], stdin=subprocess.DEVNULL, capture_output=True)
+                            "-f", "image2pipe", "-c:v", "bmp", "-"], stdin=subprocess.DEVNULL, capture_output=True)
         try:
             im = Image.open(io.BytesIO(r.stdout)).convert("RGB")
         except Exception:

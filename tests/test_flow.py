@@ -141,15 +141,15 @@ def test_next_drama_downloads_while_this_one_works(w, monkeypatch):
 
     def upload(self, j, path):
         if j["key"] == "001":  # 上传第一部时，第二部已经在后台下
-            assert self.ahead.key == "002"
-            self.ahead.thread.join()
+            assert self.aheads[0].key == "002"
+            self.aheads[0].thread.join()
             seen.append(sorted(f.name for f in (self.work / "002").rglob("*.mp4")))
-            merges.append(self.ahead.result is not None)
+            merges.append(self.aheads[0].result is not None)
             monkeypatch.setattr(pl.vj, "merge", lambda *a, **k: pytest.fail("后台拼好了，不该再拼一次"))
         return real(self, j, path)
     monkeypatch.setattr(pl.Pipeline, "upload", upload)
     out = p.run("ALL")
-    assert out["done"] == ["001", "002"] and seen == [["002.mp4", "1.mp4", "2.mp4"]] and p.ahead is None and merges == [True]
+    assert out["done"] == ["001", "002"] and seen == [["002.mp4", "1.mp4", "2.mp4"]] and p.aheads == [] and merges == [True]
     assert not (p.work / "003").exists()
     want = sum(f.stat().st_size for d in ("001.甲（2集）", "002.乙（2集）") for f in (w.cloud / "我的资源" / d).iterdir())
     assert w.bd.served <= want  # 没有重复下载
@@ -180,6 +180,52 @@ def test_stop_cancels_background_download(w, monkeypatch):
     assert made and not made[0].thread.is_alive() and made[0].stop.is_set()
 
 
+def test_pipeline_keeps_three_dramas_moving(w, monkeypatch):
+    """第一部上传时，第二部在拼接，第三部已经在下载；同一时间只有一处下载、一处拼接。"""
+    import threading
+    for n in range(1, 5):
+        w.drama(f"00{n}.剧{n}（2集）")
+    w.allow()
+    busy, most, lock, merging, third = {}, {}, threading.Lock(), threading.Event(), threading.Event()
+
+    def watch(kind, real):
+        def f(*a, **k):
+            with lock:
+                busy[kind] = busy.get(kind, 0) + 1
+                most[kind] = max(most.get(kind, 0), busy[kind])
+            try:
+                if kind == "merge" and a[1].name == "002.mp4":
+                    merging.set()
+                    assert third.wait(20)  # 第二部还没拼完，第三部就该开始下载
+                if kind == "download" and str(a[1]).endswith("003/src0"):
+                    assert merging.wait(20)
+                    third.set()
+                return real(*a, **k)
+            finally:
+                with lock:
+                    busy[kind] -= 1
+        return f
+    order, up = [], pl.Pipeline.upload
+    monkeypatch.setattr(pl.vj, "merge", watch("merge", pl.vj.merge))
+    monkeypatch.setattr(b, "download", watch("download", b.download))
+    monkeypatch.setattr(pl.Pipeline, "upload", lambda self, j, p: order.append(j["key"]) or up(self, j, p))
+    monkeypatch.setattr(pl.Pipeline, "make_cover", lambda self, j, *a: self.store.update(j, poster="x", thumb=None, thumb_set=True))
+    out = w.pipe().run("001-004")
+    assert out["done"] == order == ["001", "002", "003", "004"], out
+    assert third.is_set() and most == {"merge": 1, "download": 1}
+
+
+def test_research_is_parallel_and_survives_errors(w, monkeypatch):
+    def baike(name, get=None):
+        if name == "坏":
+            raise ValueError
+        return {"synopsis": "", "release_date": "2026", "url": "u"}
+    monkeypatch.setattr(research, "baike", baike)
+    got = research.baike_many(["好", "坏"])
+    assert got["好"]["url"] == "u" and isinstance(got["坏"], ValueError)
+    assert research.investigate("坏", [], None, {}, known=got)["errors"] == ["百度百科：ValueError"]
+
+
 def test_stop_kills_background_ffmpeg(tmp_path):
     """后台正在拼接时按停止：ffmpeg 马上结束，之后还能正常用。"""
     import threading
@@ -197,7 +243,7 @@ def test_stop_kills_background_ffmpeg(tmp_path):
         time.sleep(.01)
     a, t0 = pl.Ahead.__new__(pl.Ahead), time.monotonic()
     a.stop, a.thread = threading.Event(), t
-    a.cancel()
+    pl.stop_all([a])
     assert got == ["已停止"] and time.monotonic() - t0 < 10 and not vj._live
     assert vj.run(["ffmpeg", "-version"]).returncode == 0
 
