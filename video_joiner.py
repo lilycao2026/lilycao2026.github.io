@@ -21,7 +21,7 @@ import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Event, Lock, local
 from fractions import Fraction
 from pathlib import Path
 
@@ -73,9 +73,43 @@ def find_tools():
                  "装好后重新打开窗口再运行。")
 
 
+_here, _halt, _live, _live_lock = local(), Event(), set(), Lock()
+
+
+def say(*a, **k):
+    """打印进度；后台线程把 _here.show 设成返回假的函数，就不出声。"""
+    if getattr(_here, "show", lambda: True)():
+        print(*a, **k)
+
+
+def halt(on):
+    """on=True：结束所有正在跑的 ffmpeg，并且不再开新的；on=False：恢复。"""
+    with _live_lock:
+        _halt.set() if on else _halt.clear()
+        if on:
+            for p in _live:
+                p.kill()
+
+
 def run(cmd):
-    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
-                          text=True, encoding="utf-8", errors="replace")
+    with _live_lock:
+        if _halt.is_set():
+            raise JobError("已停止")
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, encoding="utf-8", errors="replace")
+        _live.add(p)
+    try:
+        out, err = p.communicate()
+    except BaseException:
+        p.kill()
+        p.wait()
+        raise
+    finally:
+        with _live_lock:
+            _live.discard(p)
+    if _halt.is_set():
+        raise JobError("已停止")
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
 
 def ffmpeg(args):
@@ -244,7 +278,7 @@ def gpu():
     if _GPU is None:
         _GPU = run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.2", "-pix_fmt", "yuv420p",
                     "-c:v", "h264_nvenc", "-f", "null", "-"]).returncode == 0
-        print("  转码方式：" + ("GPU（NVENC）" if _GPU else "CPU"), flush=True)
+        say("  转码方式：" + ("GPU（NVENC）" if _GPU else "CPU"), flush=True)
     return _GPU
 
 
@@ -265,7 +299,7 @@ def encode(cmd, part):
         try:
             return ffmpeg(fill(on_gpu))
         except JobError:
-            print("  GPU 转码失败，这一集改用 CPU", flush=True)
+            say("  GPU 转码失败，这一集改用 CPU", flush=True)
     with _CPU_SLOTS:
         args = fill(on_cpu)
         # Limit decoder, filter and encoder pools separately on small Colab VMs.
@@ -318,10 +352,10 @@ def run_all(one, infos, label):
             parts[n] = job.result()
             done += infos[n]["duration"]
             left = max(0, (time.monotonic() - t0) * (total - done) / done)
-            print(f"\r  {label} {count}/{len(infos)}，约剩 {hms(left)}   ", end="", flush=True)
+            say(f"\r  {label} {count}/{len(infos)}，约剩 {hms(left)}   ", end="", flush=True)
     finally:
         ex.shutdown(cancel_futures=True)
-        print()
+        say()
     return parts
 
 
@@ -360,7 +394,7 @@ def reencode(infos, out, workdir, cache=None):
                 "-t", f"{i['duration']:.3f}", "ENC", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                 "-f", "mpegts"]
         if convert(cmd, part, i, cache):
-            print(f"\n    {i['path'].name}（上次做好的）", flush=True)
+            say(f"\n    {i['path'].name}（上次做好的）", flush=True)
         return part
 
     gpu()  # 先测好，免得几个线程同时测
@@ -419,7 +453,7 @@ def quick_merge(infos, out, workdir, cache=None):
     rate, channels = sound
     odd = sum(i["vkey"] != key for i in infos)
     voice = sum(i["vkey"] == key and i["akey"] != sound for i in infos)
-    print(f"  {codec} {w}x{h}：{len(infos) - odd} 集画面原样保留"
+    say(f"  {codec} {w}x{h}：{len(infos) - odd} 集画面原样保留"
           + (f"（其中 {voice} 集只重做声音）" if voice else "") + f"，{odd} 集需要转换")
     exact = Counter(i["fps"] for i in infos if i["vkey"] == key).most_common(1)[0][0]
     vf = (f"scale=iw*sar:ih,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
@@ -433,7 +467,7 @@ def quick_merge(infos, out, workdir, cache=None):
                     "-map", f"0:{i['v']}", "-map", "1:a"]
         else:
             cmd += ["-map", f"0:{i['v']}", "-map", f"0:{i['a']}"]
-        aac = ["-c:a", "aac", "-b:a", "160k", "-ar", str(rate), "-ac", str(channels)]
+        aac = ["-c:a", "aac", "-aac_coder", "fast", "-b:a", "160k", "-ar", str(rate), "-ac", str(channels)]
         if same:
             cmd += ["-c:v", "copy", "-bsf:v", to_ts]
             # 画面原样时不能用 -t，免得切掉最后几帧；声音自己补到一样长
@@ -468,7 +502,8 @@ def check_seams(out, infos):
             raise JobError("接缝处画面有问题")
 
 
-def merge(clips, out, cache=None, *, verified=None):
+def merge(clips, out, cache=None, *, verified=None, quick_only=False):
+    """quick_only：需要全部重新转码时直接报错，不做那件慢事。"""
     # Reuse checks from the same download attempt only if the files are unchanged.
     def identity(p):
         st = p.stat()
@@ -503,10 +538,10 @@ def merge(clips, out, cache=None, *, verified=None):
                 check_seams(draft, infos)
                 if probe(draft)["rotation"] != first["rotation"]:
                     raise JobError("画面方向丢失")
-                print("  格式一致，直接拼接（无画质损失）")
+                say("  格式一致，直接拼接（无画质损失）")
                 done = True
             except JobError as e:
-                print(f"  直接拼接不行，改用转换方式。原因: {e}")
+                say(f"  直接拼接不行，改用转换方式。原因: {e}")
         if not done:
             try:
                 quick_merge(infos, draft, tmp, cache)
@@ -514,7 +549,9 @@ def merge(clips, out, cache=None, *, verified=None):
                 check_seams(draft, infos)
                 done = True
             except JobError as e:
-                print(f"  快速拼接不行，改用全部转换（较慢）。原因: {e}")
+                if quick_only:
+                    raise
+                say(f"  快速拼接不行，改用全部转换（较慢）。原因: {e}")
                 for p in tmp.glob("*.ts"):
                     p.unlink()
         if not done:

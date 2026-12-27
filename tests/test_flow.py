@@ -137,17 +137,19 @@ def test_next_drama_downloads_while_this_one_works(w, monkeypatch):
     w.drama("002.乙（2集）")
     w.drama("003.没授权（2集）")
     w.allow("001-002")
-    p, seen, real = w.pipe(), [], pl.Pipeline.upload
+    p, seen, merges, real = w.pipe(), [], [], pl.Pipeline.upload
 
     def upload(self, j, path):
         if j["key"] == "001":  # 上传第一部时，第二部已经在后台下
             assert self.ahead.key == "002"
             self.ahead.thread.join()
             seen.append(sorted(f.name for f in (self.work / "002").rglob("*.mp4")))
+            merges.append(self.ahead.result is not None)
+            monkeypatch.setattr(pl.vj, "merge", lambda *a, **k: pytest.fail("后台拼好了，不该再拼一次"))
         return real(self, j, path)
     monkeypatch.setattr(pl.Pipeline, "upload", upload)
     out = p.run("ALL")
-    assert out["done"] == ["001", "002"] and seen == [["1.mp4", "2.mp4"]] and p.ahead is None
+    assert out["done"] == ["001", "002"] and seen == [["002.mp4", "1.mp4", "2.mp4"]] and p.ahead is None and merges == [True]
     assert not (p.work / "003").exists()
     want = sum(f.stat().st_size for d in ("001.甲（2集）", "002.乙（2集）") for f in (w.cloud / "我的资源" / d).iterdir())
     assert w.bd.served <= want  # 没有重复下载
@@ -176,6 +178,60 @@ def test_stop_cancels_background_download(w, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         p.run("ALL")
     assert made and not made[0].thread.is_alive() and made[0].stop.is_set()
+
+
+def test_stop_kills_background_ffmpeg(tmp_path):
+    """后台正在拼接时按停止：ffmpeg 马上结束，之后还能正常用。"""
+    import threading
+    import time
+    vj, got = pl.vj, []
+
+    def work():
+        try:
+            vj.run(["ffmpeg", "-v", "error", "-re", "-f", "lavfi", "-i", "color=d=60", "-f", "null", "-"])
+        except vj.JobError as e:
+            got.append(str(e))
+    t = threading.Thread(target=work)
+    t.start()
+    while not vj._live:
+        time.sleep(.01)
+    a, t0 = pl.Ahead.__new__(pl.Ahead), time.monotonic()
+    a.stop, a.thread = threading.Event(), t
+    a.cancel()
+    assert got == ["已停止"] and time.monotonic() - t0 < 10 and not vj._live
+    assert vj.run(["ffmpeg", "-version"]).returncode == 0
+
+
+def test_slow_conversion_is_left_to_the_foreground(w, monkeypatch):
+    w.drama("001.甲（2集）")
+    w.drama("002.乙（2集）")
+    w.allow()
+    calls, real = [], pl.vj.reencode
+
+    def no_quick(*a):
+        raise pl.vj.JobError("x")
+    monkeypatch.setattr(pl.vj, "quick_merge", no_quick)
+    monkeypatch.setattr(pl.vj, "reencode", lambda *a: calls.append(a[3]) or real(*a))
+    monkeypatch.setattr(pl.vj, "concat_copy", no_quick)
+    assert w.pipe().run("ALL")["done"] == ["001", "002"]
+    assert len(calls) == 2 and all(calls)  # 每部只转一次，而且都带断线续做的缓存
+
+
+def test_old_failures_make_room(w, monkeypatch):
+    import os
+    from collections import namedtuple
+    p = w.pipe()
+    for n, (k, status) in enumerate({"001": "failed", "002": "failed", "003": "queued", "004": "failed"}.items()):
+        (p.work / k).mkdir()
+        (p.work / k / "x").write_bytes(b"1")
+        os.utime(p.work / k, (n + 1, n + 1))
+        p.store.jobs[k] = {"key": k, "status": status}
+    usage = namedtuple("U", "free")
+    monkeypatch.setattr(pl.shutil, "disk_usage", lambda d: usage(100 - 40 * len(list(p.work.glob("00[12]")))))
+    p.make_space("004", 50)
+    assert sorted(d.name for d in p.work.iterdir()) == ["002", "003", "004"]  # 只删最早失败的，够了就停
+    p.make_space("004", 10 ** 6)
+    assert sorted(d.name for d in p.work.iterdir()) == ["003", "004"]  # 没失败的和正在做的都不删
 
 
 def test_download_falls_back_to_fewer_lanes(w, monkeypatch, tmp_path):

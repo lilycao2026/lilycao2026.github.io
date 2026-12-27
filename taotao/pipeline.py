@@ -21,32 +21,53 @@ RESEARCH_PER_RUN = 60  # 搜索次数；YouTube 每天默认 100 次
 
 
 class Ahead:
-    """在后台先下载下一部。只下载，不碰任务队列；失败了也没关系，轮到那一部时会正常再下一次。"""
+    """在后台先下载并拼好下一部。不碰任务队列和 Drive；失败了也没关系，轮到那一部时会正常再做一次。
+    需要全部重新转码的不在后台做，留给正式流程（那边断线可以续）。"""
 
-    def __init__(self, source, job, box):
+    def __init__(self, source, job, box, cpu):
         self.key, self.loud, self.stop = job["key"], threading.Event(), threading.Event()
-        self.thread = threading.Thread(target=self._run, args=(source, dict(job), box), daemon=True)
+        self.result = None  # 拼好了才有：(素材指纹, 秒数)
+        self.thread = threading.Thread(target=self._run, args=(source, dict(job), box, cpu), daemon=True)
         self.thread.start()
 
-    def _run(self, source, job, box):
+    def _run(self, source, job, box, cpu):
+        vj._here.show = self.loud.is_set
         try:
             files = episodes.arrange(source.scan(job)["videos"], job["folder"])["files"]
-            for d, folder in places(files, box).items():
-                if not self.stop.is_set():
-                    source.fetch([f for f in files if f.get("dir", "") == d], folder, show=self.loud.is_set, stop=self.stop)
+            dirs = places(files, box)
+            for d, folder in dirs.items():
+                if self.stop.is_set():
+                    return
+                source.fetch([f for f in files if f.get("dir", "") == d], folder, show=self.loud.is_set, stop=self.stop)
+            while not cpu.acquire(timeout=.2):  # 等前一部拼完，不抢 CPU
+                if self.stop.is_set():
+                    return
+            try:
+                clips, verified = [dirs[f.get("dir", "")] / f["name"] for f in files], {}
+                if self.stop.is_set() or Pipeline.broken(clips, verified):
+                    return
+                seconds = vj.merge(clips, box / f"{job['key']}.mp4", verified=verified, quick_only=True)
+                self.result = fingerprint(files), seconds
+            finally:
+                cpu.release()
         except Exception:
             pass
 
     def finish(self):
-        """轮到这一部了：开始显示进度，等它下完。"""
+        """轮到这一部了：开始显示进度，等它做完。"""
         if self.thread.is_alive():
-            print("  这一部已经在后台下载，接着下…", flush=True)
+            print("  这一部已经在后台做，接着做…", flush=True)
         self.loud.set()
         self.thread.join()
 
     def cancel(self):
+        """只在主线程没有跑 ffmpeg 时调用，所以可以放心结束所有 ffmpeg。"""
         self.stop.set()
-        self.thread.join()
+        vj.halt(True)
+        try:
+            self.thread.join()
+        finally:
+            vj.halt(False)
 
 
 def places(files, box):
@@ -68,7 +89,7 @@ class Pipeline:
         self.work, self.premium, self.ask = Path(work), premium, ask
         self.searches, self.rivals = RESEARCH_PER_RUN, {}
         self.work.mkdir(parents=True, exist_ok=True)
-        self.ahead, self.queue = None, []
+        self.ahead, self.queue, self.cpu = None, [], threading.Lock()
 
     # ---------- 准备 ----------
     def prepare(self):
@@ -159,28 +180,44 @@ class Pipeline:
                           .get(j["status"], "ready"))
         self.store.save()
 
-    # ---------- 提前下载 ----------
+    # ---------- 提前做下一部 ----------
     def look_ahead(self):
-        """这一部下载完了，拼接和上传时网络下行是空的，先下载下一部。"""
+        """这一部下载完了：趁拼接和上传，先下载下一部；这一部拼完后再接着拼下一部。"""
         if self.ahead:
             return
         rows = self.store.rights()
         for j in self.queue:
             if j["status"] == "queued" and not j.get("video_id") and not j.get("paused") and not j.get("archived") \
                     and not self.local(j) and self.store.allowed(rows.get(j["key"]))[0]:
-                print(f"  同时在后台下载下一部：{j['key']} {j['name']}", flush=True)
-                self.ahead = Ahead(self.source, j, self.work / j["key"])
+                print(f"  同时在后台准备下一部：{j['key']} {j['name']}", flush=True)
+                self.ahead = Ahead(self.source, j, self.work / j["key"], self.cpu)
                 return
 
     def settle(self, key):
-        """开始下载之前，先等后台那份结束，保证同一时间只有一处在下载。"""
-        if self.ahead:
-            ahead, self.ahead = self.ahead, None
-            try:
-                ahead.finish() if ahead.key == key else ahead.cancel()
-            except BaseException:  # 用户按了停止
-                ahead.stop.set()
-                raise
+        """开始下载之前，先等后台那份结束，保证同一时间只有一处在下载。后台已经拼好就返回 (指纹, 秒数)。"""
+        if not self.ahead:
+            return None
+        ahead, self.ahead = self.ahead, None
+        try:
+            if ahead.key == key:
+                ahead.finish()
+                return ahead.result
+        except BaseException:  # 用户按了停止
+            ahead.cancel()
+            raise
+        ahead.cancel()
+        return None
+
+    def make_space(self, key, need):
+        """失败的剧会留着原片方便重试；本机硬盘不够时，从最早失败的开始删（百度原片不动）。"""
+        own = sum(f.stat().st_size for f in (self.work / key).rglob("*") if f.is_file())
+        old = sorted((d for d in self.work.iterdir() if d.is_dir() and d.name != key
+                      and self.store.jobs.get(d.name, {}).get("status") == "failed"), key=lambda d: d.stat().st_mtime)
+        for d in old:
+            if shutil.disk_usage(self.work).free + own >= need:
+                break
+            print(f"  云端硬盘不够，删掉 {d.name} 上次失败留下的临时文件")
+            shutil.rmtree(d, ignore_errors=True)
 
     # ---------- 单部 ----------
     def one(self, j):
@@ -256,7 +293,14 @@ class Pipeline:
         self.store.update(j, "downloading", "开始下载")
         box, clips = self.work / j["key"], []
         dirs = places(files, box)
-        self.settle(j["key"])
+        out = box / f"{j['key']}.mp4"
+        ahead = self.settle(j["key"])
+        if ahead and ahead[0] == print_ and out.is_file():
+            print("  后台已经下载并拼好")
+            self.store.update(j, "merging", "后台已经拼好")
+            self.look_ahead()
+            return self.finished(j, out, ahead[1], print_, dirs)
+        self.make_space(j["key"], total * 3)
         verified = {}
         for attempt in (1, 2):
             for d, folder in dirs.items():
@@ -271,12 +315,16 @@ class Pipeline:
                 raise ItemError("文件损坏，重新下载后仍然损坏：" + "、".join(c.name for c in bad[:5]))
             print(f"  {len(bad)} 个文件损坏，重新下载")
         self.store.update(j, "merging", "开始拼接")
-        self.look_ahead()
-        out = box / f"{j['key']}.mp4"
         try:
-            seconds = vj.merge(clips, out, self.store.dir["work"] / j["key"], verified=verified)
+            with self.cpu:
+                self.look_ahead()
+                seconds = vj.merge(clips, out, self.store.dir["work"] / j["key"], verified=verified)
         except vj.JobError as e:
             raise ItemError(str(e)) from None
+        return self.finished(j, out, seconds, print_, dirs)
+
+    def finished(self, j, out, seconds, print_, dirs):
+        """拼好的成品：检查上限，存 Drive，记进队列，删掉本机原片。"""
         info = vj.probe(out)
         if seconds > vj.YT_MAX_SECONDS or out.stat().st_size > vj.YT_MAX_BYTES:
             raise ItemError(f"超过 YouTube 上限（12 小时 / 256 GB）：{vj.hms(seconds)}")
