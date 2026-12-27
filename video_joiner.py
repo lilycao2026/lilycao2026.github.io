@@ -284,7 +284,7 @@ def gpu():
 
 CPU_ENC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
 GPU_ENC = ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
-CPU_ENC265 = ["-c:v", "libx265", "-preset", "superfast", "-crf", "20", "-x265-params", "log-level=error"]
+CPU_ENC265 = ["-c:v", "libx265", "-preset", "ultrafast", "-crf", "20", "-x265-params", "log-level=error"]
 GPU_ENC265 = ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0"]
 
 
@@ -307,7 +307,7 @@ def encode(cmd, part):
                 "-threads:v", str(ENCODE_THREADS), args[-1]]
         if mark == "ENC265":
             n = args.index("-x265-params") + 1
-            args[n] += f":pools={ENCODE_THREADS}:frame-threads=1"
+            args[n] += f":pools={ENCODE_THREADS}:frame-threads={ENCODE_THREADS}"
         ffmpeg(args)
 
 
@@ -340,21 +340,40 @@ def convert(cmd, part, info, cache):
     return False
 
 
-def run_all(one, infos, label):
-    """同时处理几集，每做完一集显示进度和预计剩余时间；有一集失败就不再开始后面的。"""
-    t0, total, done = time.monotonic(), sum(i["duration"] for i in infos), 0
-    parts = [None] * len(infos)
-    ex = ThreadPoolExecutor(WORKERS)
+def time_left(spent, groups):
+    """groups 是每类的 (已做秒数, 总秒数)。重新编码比原样保留慢几十倍，要分开算，取最慢的一类。
+    某一类还没做完一集时算不出来，返回 None。"""
+    if any(total and not done for done, total in groups):
+        return None
+    return max((spent * (total - done) / done for done, total in groups if total), default=0)
+
+
+def run_all(one, infos, label, slow=lambda i: True):
+    """同时处理几集，显示进度和预计剩余时间；有一集失败就不再开始后面的。
+    slow(i) 为真的要重新编码，单独排队，不挡住原样保留的那些。"""
+    kinds = [bool(slow(i)) for i in infos]
+    count, done, total = {True: 0, False: 0}, {True: 0, False: 0}, {True: 0, False: 0}
+    for k, i in zip(kinds, infos):
+        total[k] += i["duration"]
+    encoders = (2 if gpu() else ENCODE_WORKERS) if any(kinds) else 0
+    pools = {True: ThreadPoolExecutor(max(1, encoders)), False: ThreadPoolExecutor(max(1, WORKERS - encoders))}
+    parts, t0 = [None] * len(infos), time.monotonic()
     try:
-        jobs = {ex.submit(one, n, i): n for n, i in enumerate(infos)}
-        for count, job in enumerate(as_completed(jobs), 1):
+        jobs = {pools[kinds[n]].submit(one, n, i): n for n, i in enumerate(infos)}
+        for job in as_completed(jobs):
             n = jobs[job]
-            parts[n] = job.result()
-            done += infos[n]["duration"]
-            left = max(0, (time.monotonic() - t0) * (total - done) / done)
-            say(f"\r  {label} {count}/{len(infos)}，约剩 {hms(left)}   ", end="", flush=True)
+            parts[n], k = job.result(), kinds[n]
+            count[k] += 1
+            done[k] += infos[n]["duration"]
+            left = time_left(time.monotonic() - t0, [(done[x], total[x]) for x in (True, False)])
+            say(f"\r  {label} {sum(count.values())}/{len(infos)}"
+                + (f"（重新编码 {count[True]}/{sum(kinds)}）" if any(kinds) else "")
+                + ("，正在估算时间" if left is None else f"，约剩 {hms(left)}") + "   ", end="", flush=True)
     finally:
-        ex.shutdown(cancel_futures=True)
+        for ex in pools.values():
+            ex.shutdown(wait=False, cancel_futures=True)
+        for ex in pools.values():
+            ex.shutdown()
         say()
     return parts
 
@@ -440,6 +459,17 @@ def pick_base(infos):
     return best[1]
 
 
+def differences(infos, key):
+    """说明要重新编码的几集和多数集差在哪，例如「40 集：高 1920（多数 1922）」。"""
+    names, why, first = ("编码", "宽", "高", "像素格式", "像素比例", "旋转", "帧率"), Counter(), {}
+    for i in infos:
+        if i["vkey"] != key:
+            text = "，".join(f"{n} {a}（多数 {b}）" for n, a, b in zip(names, i["vkey"], key) if a != b)
+            why[text] += 1
+            first.setdefault(text, i["path"].name)
+    return [f"{n} 集：{text}，如 {first[text]}" for text, n in why.most_common(5)]
+
+
 def quick_merge(infos, out, workdir, cache=None):
     """画面格式相同的原样保留，只转换不同的，再拼起来。声音不同时只重做声音。"""
     key = pick_base(infos)
@@ -455,6 +485,8 @@ def quick_merge(infos, out, workdir, cache=None):
     voice = sum(i["vkey"] == key and i["akey"] != sound for i in infos)
     say(f"  {codec} {w}x{h}：{len(infos) - odd} 集画面原样保留"
           + (f"（其中 {voice} 集只重做声音）" if voice else "") + f"，{odd} 集需要转换")
+    for line in differences(infos, key):
+        say(f"    {line}")
     exact = Counter(i["fps"] for i in infos if i["vkey"] == key).most_common(1)[0][0]
     vf = (f"scale=iw*sar:ih,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
           f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar={sar},fps={exact},format={pix}")
@@ -482,7 +514,7 @@ def quick_merge(infos, out, workdir, cache=None):
 
     if odd:
         gpu()
-    parts = run_all(one, infos, "处理")
+    parts = run_all(one, infos, "处理", lambda i: i["vkey"] != key)
     join_ts(parts, infos, out, workdir)
     for p in parts:
         p.unlink()

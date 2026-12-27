@@ -278,6 +278,21 @@ def test_mixed_formats_convert_the_fewest(clips, tmp_path, monkeypatch):
     assert done == [str(wide)] and vj.probe(tmp_path / "3.mp4")["w"] == 360
 
 
+def test_time_left_follows_the_slow_episodes():
+    # 116 集原样保留的快做完了，40 集重新编码的只做完 5 集：时间要按后者算
+    assert vj.time_left(825, [(5, 40), (84, 116)]) == pytest.approx(825 * 7)
+    assert vj.time_left(60, [(0, 40), (84, 116)]) is None  # 一集都没编完，不乱猜
+    assert vj.time_left(60, [(0, 0), (58, 116)]) == pytest.approx(60) and vj.time_left(5, [(3, 3), (0, 0)]) == 0
+
+
+def test_says_why_episodes_need_converting(clips, tmp_path, capsys):
+    wide = clip(tmp_path / "w.mp4", 2, "368x640")
+    vj.merge([clips["b"], wide, clips["a"], clips["fps"]], tmp_path / "o.mp4")
+    out = capsys.readouterr().out
+    assert "1 集：宽 368（多数 360），如 w.mp4" in out and "1 集：帧率 30（多数 25），如 fps.mp4" in out
+    assert "重新编码 2/2" in out
+
+
 def test_merge_keeps_proportions(clips, tmp_path):
     out = tmp_path / "s.mp4"
     vj.reencode([vj.probe(clips["sar"]), vj.probe(clips["a"])], out, tmp_path)
