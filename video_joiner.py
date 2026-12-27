@@ -470,8 +470,9 @@ def differences(infos, key):
     return [f"{n} 集：{text}，如 {first[text]}" for text, n in why.most_common(5)]
 
 
-def quick_merge(infos, out, workdir, cache=None):
-    """画面格式相同的原样保留，只转换不同的，再拼起来。声音不同时只重做声音。"""
+def quick_merge(infos, out, workdir, cache=None, redo=()):
+    """画面格式相同的原样保留，只转换不同的，再拼起来。声音不同时只重做声音。
+    redo：格式虽然相同、也要重新编码的序号。workdir 里已经做好的集直接用。"""
     key = pick_base(infos)
     codec, w, h, pix, sar, _, fps = key
     to_ts, enc, _ = COPYABLE[codec]
@@ -481,18 +482,22 @@ def quick_merge(infos, out, workdir, cache=None):
     weight.pop(None, None)
     sound = weight.most_common(1)[0][0] if weight else (48000, 2)
     rate, channels = sound
-    odd = sum(i["vkey"] != key for i in infos)
-    voice = sum(i["vkey"] == key and i["akey"] != sound for i in infos)
-    say(f"  {codec} {w}x{h}：{len(infos) - odd} 集画面原样保留"
-          + (f"（其中 {voice} 集只重做声音）" if voice else "") + f"，{odd} 集需要转换")
-    for line in differences(infos, key):
-        say(f"    {line}")
+    turn = {id(i) for n, i in enumerate(infos) if i["vkey"] != key or n in redo}
+    odd = len(turn)
+    voice = sum(id(i) not in turn and i["akey"] != sound for i in infos)
+    if not redo:
+        say(f"  {codec} {w}x{h}：{len(infos) - odd} 集画面原样保留"
+            + (f"（其中 {voice} 集只重做声音）" if voice else "") + f"，{odd} 集需要转换")
+        for line in differences(infos, key):
+            say(f"    {line}")
     exact = Counter(i["fps"] for i in infos if i["vkey"] == key).most_common(1)[0][0]
     vf = (f"scale=iw*sar:ih,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
           f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar={sar},fps={exact},format={pix}")
 
     def one(n, i):
-        part, same = workdir / f"q{n:05d}.ts", i["vkey"] == key
+        part, same = workdir / f"q{n:05d}.ts", id(i) not in turn
+        if part.exists():
+            return part
         cmd = ["-i", str(i["path"])]
         if i["a"] is None:
             cmd += ["-f", "lavfi", "-i", f"anullsrc=r={rate}:cl=stereo:d={i['duration']:.3f}",
@@ -514,24 +519,62 @@ def quick_merge(infos, out, workdir, cache=None):
 
     if odd:
         gpu()
-    parts = run_all(one, infos, "处理", lambda i: i["vkey"] != key)
+    parts = run_all(one, infos, "处理", lambda i: id(i) in turn)
+    say("  合成整部视频…", flush=True)
     join_ts(parts, infos, out, workdir)
-    for p in parts:
-        p.unlink()
 
 
-def check_seams(out, infos):
-    """每个接缝前后真正解码一次，看画面有没有坏；三种拼接方式都查。"""
+def bad_seams(out, infos):
+    """每个接缝前后真正解码一次，看画面有没有坏；三种拼接方式都查。
+    返回 {接缝前那一集的序号: ffmpeg 说的问题}。"""
     def seam(t):
         r = run(["ffmpeg", "-v", "error", "-ss", f"{max(0, t - 1):.3f}", "-i", str(out), "-t", "2", "-f", "null", "-"])
-        return bool(r.returncode or r.stderr.strip())
+        said = r.stderr.strip()
+        return said.splitlines()[0][-160:] if said else "无法解码" if r.returncode else ""
     at, seams = 0, []
     for i in infos[:-1]:
         at += i["duration"]
         seams.append(at)
+    bad = {}
     with ThreadPoolExecutor(WORKERS) as ex:
-        if any(ex.map(seam, seams)):
-            raise JobError("接缝处画面有问题")
+        for n, said in enumerate(ex.map(seam, seams)):
+            if said:
+                bad[n] = said
+            say(f"\r  检查接缝 {n + 1}/{len(seams)}  ", end="", flush=True)
+    if seams:
+        say()
+    return bad
+
+
+def check_seams(out, infos):
+    bad = bad_seams(out, infos)
+    if bad:
+        n, said = next(iter(bad.items()))
+        raise JobError(f"接缝处画面有问题（{len(bad)} 处，如 {infos[n]['path'].name} 之后：{said}）")
+
+
+def quick_and_repair(infos, draft, tmp, cache, want):
+    """快速拼接；接缝有问题时只重新编码它两边的集，不必整部重来。"""
+    redo = set()
+    for _ in range(3):
+        quick_merge(infos, draft, tmp, cache, redo)
+        check_output(draft, sum(i["duration"] for i in infos), len(infos), **want)
+        bad = bad_seams(draft, infos)
+        if not bad:
+            break
+        for n, said in list(bad.items())[:3]:
+            say(f"    {infos[n]['path'].name} 和 {infos[n + 1]['path'].name} 之间：{said}")
+        fresh = {m for n in bad for m in (n, n + 1)} - redo
+        if not fresh:
+            raise JobError(f"接缝处画面有问题，重新编码两边也没用（{len(bad)} 处）：{next(iter(bad.values()))}")
+        say(f"  {len(bad)} 处接缝有问题，只重新编码旁边的 {len(fresh)} 集")
+        for m in fresh:
+            (tmp / f"q{m:05d}.ts").unlink(missing_ok=True)
+        redo |= fresh
+    else:
+        raise JobError("接缝处画面有问题，修了几次还有")
+    for p in tmp.glob("q*.ts"):
+        p.unlink()
 
 
 def merge(clips, out, cache=None, *, verified=None, quick_only=False):
@@ -576,9 +619,7 @@ def merge(clips, out, cache=None, *, verified=None, quick_only=False):
                 say(f"  直接拼接不行，改用转换方式。原因: {e}")
         if not done:
             try:
-                quick_merge(infos, draft, tmp, cache)
-                check_output(draft, expected, len(clips), **want)
-                check_seams(draft, infos)
+                quick_and_repair(infos, draft, tmp, cache, want)
                 done = True
             except JobError as e:
                 if quick_only:

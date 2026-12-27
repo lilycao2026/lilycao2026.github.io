@@ -3,6 +3,7 @@ import io
 import json
 import re
 import subprocess
+import warnings
 from pathlib import Path
 
 import cv2
@@ -125,7 +126,9 @@ def best_frame(video, out, samples=36):
 def _words(text):
     """按词切开，换行时不把「空間」拆成两行；没装 jieba 就按字。"""
     try:
-        import jieba
+        with warnings.catch_warnings():  # jieba 自己的语法警告，看着像报错
+            warnings.simplefilter("ignore")
+            import jieba
         jieba.setLogLevel(60)
         out, at = [], 0
         for w in jieba.cut(meta.simp(text)):  # 简繁一字对一字，长度相同

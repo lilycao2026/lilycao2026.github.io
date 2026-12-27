@@ -293,6 +293,53 @@ def test_says_why_episodes_need_converting(clips, tmp_path, capsys):
     assert "重新编码 2/2" in out
 
 
+def test_bad_seam_only_redoes_its_two_neighbours(clips, tmp_path, monkeypatch, capsys):
+    """191 集里坏一处接缝，不能把 191 集全部重新编码。"""
+    names = []
+    for n in range(6):
+        names.append(clip(tmp_path / f"{n}.mp4", 2, extra=("-x264-params", f"ref={1 + n % 3}")))
+    done, real, checks = [], vj.encode, []
+    monkeypatch.setattr(vj, "encode", lambda cmd, part: (done.append(vj.Path(cmd[1]).name), real(cmd, part)))
+    seams = vj.bad_seams
+    monkeypatch.setattr(vj, "bad_seams", lambda out, infos: checks.append(1) or ({2: "坏"} if len(checks) == 1 else seams(out, infos)))
+    monkeypatch.setattr(vj, "reencode", lambda *a: pytest.fail("不该全部重新编码"))
+    out = tmp_path / "o.mp4"
+    assert vj.merge(names, out) == pytest.approx(12, abs=.5)
+    assert sorted(done) == ["2.mp4", "3.mp4"] and len(checks) == 2
+    assert "2.mp4 和 3.mp4 之间：坏" in capsys.readouterr().out
+    assert vj.packets(out) == sum(map(vj.packets, names))
+
+
+def test_seam_that_cannot_be_repaired_stops_early(clips, tmp_path, monkeypatch):
+    tries = []
+    monkeypatch.setattr(vj, "bad_seams", lambda out, infos: tries.append(1) or {0: "坏"})
+    with pytest.raises(vj.JobError, match="重新编码两边也没用.*坏"):
+        vj.merge([clips["a"], clips["fps"], clips["b"]], tmp_path / "o.mp4", quick_only=True)
+    assert len(tries) == 2
+
+
+def test_broken_picture_near_a_seam_is_repaired(tmp_path, monkeypatch, capsys):
+    """原片结尾本身就有坏数据：查得出来，而且重新编码那两集就能修好。"""
+    good = [clip(tmp_path / f"{n}.mp4", 3, codec="libx265", extra=("-x265-params", f"log-level=error:keyint={20 + n}")) for n in range(4)]
+    info = vj.json.loads(vj.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "packet=pos,size,pts_time",
+                                 "-of", "json", str(good[1])]).stdout)["packets"]
+    data = bytearray(good[1].read_bytes())
+    for p in info[-12:-2]:
+        a, n = int(p["pos"]), int(p["size"])
+        for k in range(a + 12, a + n):
+            data[k] ^= 0x5A
+    good[1].write_bytes(data)
+    monkeypatch.setattr(vj, "reencode", lambda *a: pytest.fail("不该全部重新编码"))
+    vj.merge(good, tmp_path / "o.mp4")
+    out = capsys.readouterr().out
+    assert "1.mp4 和 2.mp4 之间" in out and "只重新编码旁边的 2 集" in out
+
+
+def test_cold_face_is_not_noodles():
+    assert meta.trad("冷面王爷撞见奶娃心声") == "冷面王爺撞見奶娃心聲"
+    assert meta.trad("我把冷面老公拿捏了") == "我把冷面老公拿捏了" and meta.trad("冷面馆") == "冷麵館"
+
+
 def test_merge_keeps_proportions(clips, tmp_path):
     out = tmp_path / "s.mp4"
     vj.reencode([vj.probe(clips["sar"]), vj.probe(clips["a"])], out, tmp_path)

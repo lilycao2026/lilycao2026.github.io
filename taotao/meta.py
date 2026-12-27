@@ -26,7 +26,8 @@ def _convert(mode, text):
 
 
 def trad(text):
-    return _convert("s2tw", text)
+    # 剧名里的「冷面」都是说人冷淡，OpenCC 却当成吃的面
+    return re.sub(r"冷麵(?![館店攤條湯])", "冷面", _convert("s2tw", text))
 
 
 def simp(text):
