@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from conftest import clip
 import video_joiner as vj
 from taotao import ItemError, SystemPause, cover, episodes, meta, research
 from taotao.store import RunLock, Store
@@ -234,6 +235,42 @@ def test_merge_kinds(clips, tmp_path):
         assert abs(vj.merge([clips[c] for c in names], out, tmp_path / f"cache{n}") - secs) < .5
         i = vj.probe(out)
         assert (i["w"], i["h"]) == size and i["a"] is not None
+
+
+def sharp(a, b, start):
+    """a 从 start 秒开始的画面和 b 一样不一样（SSIM，1 = 一模一样）。"""
+    r = vj.run(["ffmpeg", "-ss", str(start), "-i", str(a), "-i", str(b), "-lavfi",
+                "[0:v]setpts=PTS-STARTPTS[x];[1:v]setpts=PTS-STARTPTS[y];[x][y]ssim=shortest=1", "-f", "null", "-"])
+    return float(__import__("re").findall(r"All:([\d.]+)", r.stderr)[-1])
+
+
+def test_hevc_is_copied_not_reencoded(tmp_path, monkeypatch, capsys):
+    """H.265 短剧：每集编码参数不同也要原样拼，不能全部重新编码。"""
+    x = ("-x265-params", "log-level=error")
+    one = clip(tmp_path / "1.mp4", 2, codec="libx265", extra=x)
+    two = clip(tmp_path / "2.mp4", 3, codec="libx265", color="testsrc", extra=("-x265-params", "log-level=error:ref=1:bframes=0:ctu=32"))
+    he = clip(tmp_path / "3.mp4", 4, codec="libx265", extra=(*x, "-c:a", "libmp3lame"))
+    mute = clip(tmp_path / "4.mp4", 2, codec="libx265", audio=False, extra=x)
+    monkeypatch.setattr(vj, "encode", lambda *a: pytest.fail("不该重新编码"))
+    out = tmp_path / "o.mp4"
+    assert vj.merge([one, two, he, mute], out) == pytest.approx(11, abs=.3)
+    assert vj.probe(out)["vcodec"] == "hevc" and "2 集只重做声音" in capsys.readouterr().out
+    assert vj.packets(out) == sum(map(vj.packets, (one, two, he, mute)))
+    assert sharp(out, one, 0) > .999 and sharp(out, two, 2) > .999
+
+
+def test_mixed_formats_convert_the_fewest(clips, tmp_path, monkeypatch):
+    done, real = [], vj.encode
+    monkeypatch.setattr(vj, "encode", lambda cmd, part: (done.append(cmd[1]), real(cmd, part)))
+    # 大多数是 H.265，夹一集 H.264：只转那一集
+    x = ("-x265-params", "log-level=error")
+    h = [clip(tmp_path / f"h{n}.mp4", 4, codec="libx265", extra=x) for n in range(2)]
+    vj.merge([h[0], clips["a"], h[1]], tmp_path / "1.mp4")
+    assert done == [str(clips["a"])] and vj.probe(tmp_path / "1.mp4")["vcodec"] == "hevc"
+    # 一集更清晰：以它为标准放大别的，它自己原样保留
+    done.clear()
+    vj.merge([clips["a"], clips["big"]], tmp_path / "2.mp4")
+    assert done == [str(clips["a"])]
 
 
 def test_merge_keeps_proportions(clips, tmp_path):

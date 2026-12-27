@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -230,13 +231,14 @@ class Pipeline:
 
     @staticmethod
     def broken(clips):
-        bad = []
-        for c in clips:
+        def ok(c):
             try:
                 vj.check_complete(vj.probe(c))
+                return True
             except vj.JobError:
-                bad.append(c)
-        return bad
+                return False
+        with ThreadPoolExecutor(4) as ex:
+            return [c for c, good in zip(clips, ex.map(ok, clips)) if not good]
 
     @staticmethod
     def copy(src, dest):

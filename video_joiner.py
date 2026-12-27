@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from fractions import Fraction
 from pathlib import Path
 
@@ -39,6 +39,7 @@ DEFAULTS = {
     "description": "",
     "delete_merged_after_upload": False,
 }
+WORKERS = max(2, min(4, os.cpu_count() or 2))
 YT_MAX_SECONDS = 12 * 3600
 YT_MAX_BYTES = 256 * 1000 ** 3
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
@@ -179,12 +180,14 @@ def probe(path):
                                 "sample_aspect_ratio", "time_base", "color_transfer", "extradata_hash")]
     a_sig = [a.get(k) for k in ("index", "codec_name", "profile", "sample_rate", "channels",
                                 "time_base", "extradata_hash")] if a else None
+    channels = a.get("channels") if a else None
     return {"path": path, "path_area": int(min(v["width"] * v["height"], w * h) * 0.98), "duration": duration, "start": float(data["format"].get("start_time") or 0), "w": w, "h": h, "fps": fps, "rotation": rotation,
             "v": v["index"], "a": a["index"] if a else None,
             "vcodec": v.get("codec_name"),
-            "key": (v.get("codec_name"), v["width"], v["height"], v.get("pix_fmt"), str(sar), rotation,
-                    round(float(fps)), *((a.get("codec_name"), a.get("sample_rate"), a.get("channels"))
-                                         if a else (None, None, None))),
+            "vkey": (v.get("codec_name"), v["width"], v["height"], v.get("pix_fmt"), str(sar), rotation, round(float(fps))),
+            # 只有普通 AAC（LC）能放心原样拼；HE-AAC 和别的格式只重做声音，很快
+            "akey": (int(a["sample_rate"]), channels) if a and a.get("codec_name") == "aac" and a.get("profile") == "LC"
+            and channels in (1, 2) else None,
             "sig": json.dumps([v_sig, a_sig, rotation, round(float(fps), 1),
                                [s["codec_type"] for s in streams]])}
 
@@ -242,19 +245,23 @@ def gpu():
 
 CPU_ENC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
 GPU_ENC = ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
+CPU_ENC265 = ["-c:v", "libx265", "-preset", "superfast", "-crf", "20", "-x265-params", "log-level=error"]
+GPU_ENC265 = ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0"]
 
 
 def encode(cmd, part):
-    """cmd 里的 "ENC" 换成实际编码器；GPU 失败自动改用 CPU。"""
+    """cmd 里的 "ENC"（H.264）或 "ENC265" 换成实际编码器；GPU 失败自动改用 CPU。"""
+    mark, on_gpu, on_cpu = ("ENC265", GPU_ENC265, CPU_ENC265) if "ENC265" in cmd else ("ENC", GPU_ENC, CPU_ENC)
+
     def fill(enc):
-        n = cmd.index("ENC")
+        n = cmd.index(mark)
         return cmd[:n] + enc + cmd[n + 1:] + [str(part)]
     if gpu():
         try:
-            return ffmpeg(fill(GPU_ENC))
+            return ffmpeg(fill(on_gpu))
         except JobError:
             print("  GPU 转码失败，这一集改用 CPU", flush=True)
-    ffmpeg(fill(CPU_ENC))
+    ffmpeg(fill(on_cpu))
 
 
 def convert(cmd, part, info, cache):
@@ -277,13 +284,34 @@ def convert(cmd, part, info, cache):
     return False
 
 
+def run_all(one, infos, label):
+    """同时处理几集，每做完一集显示进度和预计剩余时间；有一集失败就不再开始后面的。"""
+    t0, total, done = time.time(), sum(i["duration"] for i in infos), 0
+    parts = [None] * len(infos)
+    ex = ThreadPoolExecutor(WORKERS)
+    try:
+        jobs = {ex.submit(one, n, i): n for n, i in enumerate(infos)}
+        for count, job in enumerate(as_completed(jobs), 1):
+            n = jobs[job]
+            parts[n] = job.result()
+            done += infos[n]["duration"]
+            left = (time.time() - t0) * (total - done) / done
+            print(f"\r  {label} {count}/{len(infos)}，约剩 {hms(left)}   ", end="", flush=True)
+    finally:
+        ex.shutdown(cancel_futures=True)
+        print()
+    return parts
+
+
 def join_ts(parts, infos, out, workdir):
     lst = workdir / "parts.txt"
     lst.write_text("".join(f"file '{p.name}'\nduration {i['duration']:.6f}\n" for p, i in zip(parts, infos)),
                    encoding="utf-8")
     ffmpeg(["-f", "concat", "-safe", "0", "-i", str(lst), "-map", "0:v:0", "-map", "0:a:0", "-c", "copy",
             "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(out)])
-    if packets(out) != sum(packets(p) for p in parts):
+    with ThreadPoolExecutor(WORKERS) as ex:
+        total = sum(ex.map(packets, parts))
+    if packets(out) != total:
         raise JobError("拼接后画面数量不对")
 
 
@@ -298,10 +326,8 @@ def reencode(infos, out, workdir, cache=None):
     # 先按 SAR 还原成方形像素，否则人物会被拉宽或压扁
     vf = (f"scale=trunc(iw*sar/2)*2:ih,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
           f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p")
-    use_gpu = gpu()
-    workers = 2 if use_gpu else min(2, max(1, (os.cpu_count() or 2) // 2))
-    def one(job):
-        n, i = job
+
+    def one(n, i):
         part = workdir / f"r{n:05d}.ts"
         cmd = ["-i", str(i["path"])]
         if i["a"] is None:
@@ -311,13 +337,12 @@ def reencode(infos, out, workdir, cache=None):
         cmd += ["-vf", vf, "-af", "aresample=48000:async=1:first_pts=0,apad",
                 "-t", f"{i['duration']:.3f}", "ENC", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                 "-f", "mpegts"]
-        print(f"    开始转换 {n}/{len(infos)}: {i['path'].name} ({i['duration']:.0f} 秒)", flush=True)
-        again = convert(cmd, part, i, cache)
-        print(f"    转换 {n}/{len(infos)}: {i['path'].name}" + ("（上次做好的）" if again else ""), flush=True)
+        if convert(cmd, part, i, cache):
+            print(f"\n    {i['path'].name}（上次做好的）", flush=True)
         return part
-    print(f"  并行转码：{workers} 个任务", flush=True)
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        parts = list(ex.map(one, enumerate(infos, 1)))
+
+    gpu()  # 先测好，免得几个线程同时测
+    parts = run_all(one, infos, "转换")
     join_ts(parts, infos, out, workdir)
     for p in parts:
         p.unlink()
@@ -329,55 +354,76 @@ def packets(path):
     return int(re.search(r"\d+", r.stdout or "0")[0])
 
 
+# 能原样拼接的画面格式：(转成 TS 用的过滤器, 编码器, 编码比 H.264 慢几倍)
+COPYABLE = {"h264": ("h264_mp4toannexb", "ENC", 1), "hevc": ("hevc_mp4toannexb", "ENC265", 3)}
+
+
+def pick_base(infos):
+    """选一种格式当标准，让需要重新编码的画面最少；画质更高的几集绝不缩小。"""
+    total, area = sum(i["duration"] for i in infos), max(i["w"] * i["h"] for i in infos)
+    best, why = None, []
+    for key in dict.fromkeys(i["vkey"] for i in infos):
+        codec, w, h, pix, sar, rotation, fps = key
+        same = [i for i in infos if i["vkey"] == key]
+        odd = total - sum(i["duration"] for i in same)
+        name = f"{len(same)} 集 {codec} {w}x{h} {pix} {fps}fps"
+        if codec not in COPYABLE or rotation or not fps or not (
+                pix == "yuv420p" or pix == "yuv420p10le" and len(same) == len(infos)):
+            why.append(f"{name}：这种格式不能原样拼")
+        elif same[0]["w"] * same[0]["h"] < area:
+            why.append(f"{name}：有几集分辨率更高，会降低它们的画质")
+        elif odd * COPYABLE[codec][2] >= total:
+            why.append(f"{name}：其余几集转换起来更慢")
+        elif best is None or odd * COPYABLE[codec][2] < best[0]:
+            best = odd * COPYABLE[codec][2], key
+    if not best:
+        raise JobError("；".join(why[:4]))
+    return best[1]
+
+
 def quick_merge(infos, out, workdir, cache=None):
-    """多数几集原样保留，只转换格式不同的，再拼起来。"""
+    """画面格式相同的原样保留，只转换不同的，再拼起来。声音不同时只重做声音。"""
+    key = pick_base(infos)
+    codec, w, h, pix, sar, _, fps = key
+    to_ts, enc, _ = COPYABLE[codec]
     weight = Counter()
     for i in infos:
-        weight[i["key"]] += i["duration"]
-    # Prefer a compatible full-resolution group so a minority of HD clips does not force a full encode.
-    max_area = max(i["w"] * i["h"] for i in infos)
-    candidates = {i["key"] for i in infos if i["key"][0] == "h264" and i["key"][3] == "yuv420p"
-                  and i["key"][5] == 0 and i["key"][6] and i["key"][7] == "aac"
-                  and i["w"] * i["h"] == max_area}
-    key = max(candidates, key=lambda k: (weight[k], str(k))) if candidates else weight.most_common(1)[0][0]
-    codec, w, h, pix, sar, rotation, fps, acodec, rate, channels = key
-    if codec != "h264" or pix != "yuv420p" or acodec != "aac" or rotation or not fps:
-        raise JobError(f"快速拼接格式不兼容: codec={codec}, pix={pix}, audio={acodec}, rotation={rotation}, fps={fps}")
-    odd = [i for i in infos if i["key"] != key]
-    if any(i["w"] * i["h"] > w * h for i in odd):
-        raise JobError("有几集分辨率更高，快速拼接会降低它们的画质")
-    print(f"  {len(infos) - len(odd)} 集原样保留，{len(odd)} 集需要转换")
-    exact = Counter(i["fps"] for i in infos if i["key"] == key).most_common(1)[0][0]
+        weight[i["akey"]] += i["duration"]
+    weight.pop(None, None)
+    sound = weight.most_common(1)[0][0] if weight else (48000, 2)
+    rate, channels = sound
+    odd = sum(i["vkey"] != key for i in infos)
+    voice = sum(i["vkey"] == key and i["akey"] != sound for i in infos)
+    print(f"  {codec} {w}x{h}：{len(infos) - odd} 集画面原样保留"
+          + (f"（其中 {voice} 集只重做声音）" if voice else "") + f"，{odd} 集需要转换")
+    exact = Counter(i["fps"] for i in infos if i["vkey"] == key).most_common(1)[0][0]
     vf = (f"scale=iw*sar:ih,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-          f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar={sar},fps={exact},format=yuv420p")
+          f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar={sar},fps={exact},format={pix}")
 
-    def one(job):
-        n, i = job
-        part = workdir / f"q{n:05d}.ts"
+    def one(n, i):
+        part, same = workdir / f"q{n:05d}.ts", i["vkey"] == key
         cmd = ["-i", str(i["path"])]
-        if i["key"] == key:
-            cmd += ["-map", f"0:{i['v']}", "-map", f"0:{i['a']}", "-c", "copy", "-bsf:v", "h264_mp4toannexb"]
+        if i["a"] is None:
+            cmd += ["-f", "lavfi", "-i", f"anullsrc=r={rate}:cl=stereo:d={i['duration']:.3f}",
+                    "-map", f"0:{i['v']}", "-map", "1:a"]
         else:
-            if i["a"] is None:
-                cmd += ["-f", "lavfi", "-i", f"anullsrc=r={rate}:cl=stereo", "-map", f"0:{i['v']}", "-map", "1:a"]
-            else:
-                cmd += ["-map", f"0:{i['v']}", "-map", f"0:{i['a']}"]
+            cmd += ["-map", f"0:{i['v']}", "-map", f"0:{i['a']}"]
+        aac = ["-c:a", "aac", "-b:a", "160k", "-ar", str(rate), "-ac", str(channels)]
+        if same:
+            cmd += ["-c:v", "copy", "-bsf:v", to_ts]
+            # 画面原样时不能用 -t，免得切掉最后几帧；声音自己补到一样长
+            cmd += ["-c:a", "copy"] if i["akey"] == sound else [
+                "-af", f"aresample={rate}:async=1:first_pts=0,apad=whole_dur={i['duration']:.3f}", *aac]
+            ffmpeg([*cmd, "-f", "mpegts", str(part)])
+        else:
             cmd += ["-vf", vf, "-af", f"aresample={rate}:async=1:first_pts=0,apad", "-t", f"{i['duration']:.3f}",
-                    "ENC", "-c:a", "aac", "-b:a", "160k",
-                    "-ar", str(rate), "-ac", str(channels)]
-        cmd += ["-f", "mpegts"]
-        if i["key"] == key:
-            ffmpeg(cmd + [str(part)])
-        else:
+                    enc, *aac, "-f", "mpegts"]
             convert(cmd, part, i, cache)
         return part
 
-    parts = []
-    with ThreadPoolExecutor(2) as ex:
-        for n, part in enumerate(ex.map(one, enumerate(infos)), 1):
-            parts.append(part)
-            print(f"\r  处理 {n}/{len(infos)}", end="", flush=True)
-    print()
+    if odd:
+        gpu()
+    parts = run_all(one, infos, "处理")
     join_ts(parts, infos, out, workdir)
     for p in parts:
         p.unlink()
@@ -392,7 +438,7 @@ def check_seams(out, infos):
     for i in infos[:-1]:
         at += i["duration"]
         seams.append(at)
-    with ThreadPoolExecutor(2) as ex:
+    with ThreadPoolExecutor(WORKERS) as ex:
         if any(ex.map(seam, seams)):
             raise JobError("接缝处画面有问题")
 
