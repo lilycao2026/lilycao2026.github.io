@@ -29,7 +29,7 @@ class ApiError(ItemError):
 
 class YouTube:
     def __init__(self, app, refresh_token, api="https://www.googleapis.com", oauth="https://oauth2.googleapis.com",
-                 sleep=time.sleep, chunk=32 << 20):
+                 sleep=time.sleep, chunk=128 << 20):
         self.app, self.refresh, self.api, self.oauth = app, refresh_token, api, oauth
         self.sleep, self.chunk, self.http = sleep, chunk, requests.Session()
         self.access, self.until, self._mine = None, 0, None
@@ -148,7 +148,7 @@ class YouTube:
         return r.headers["Location"]
 
     def _put(self, uri, data, span):
-        return self.http.put(uri, data=data, timeout=300, allow_redirects=False,
+        return self.http.put(uri, data=data, timeout=900, allow_redirects=False,
                              headers={"Authorization": "Bearer " + self.token(), "Content-Range": span})
 
     def send(self, path, uri, before_last=lambda: None, progress=lambda done, size: None):

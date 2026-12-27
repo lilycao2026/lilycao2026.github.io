@@ -40,7 +40,7 @@ class LocalSource:
         return _sort([{"name": f.name, "size": f.stat().st_size, "dir": str(f.parent.relative_to(top)), "id": str(f)}
                       for f in sorted(top.rglob("*")) if f.is_file() and not f.name.startswith(".")])
 
-    def fetch(self, files, folder):
+    def fetch(self, files, folder, **_):
         folder.mkdir(parents=True, exist_ok=True)
         for f in files:
             dest = folder / f["name"]
@@ -77,6 +77,7 @@ class BaiduSource:
             return out
         return _sort(self._do(walk, job["path"]))
 
-    def fetch(self, files, folder):
+    def fetch(self, files, folder, **k):
+        """k 可以带 show / stop，见 baidu_to_drive.download。"""
         folder.mkdir(parents=True, exist_ok=True)
-        self._do(self.b.download, files, folder)
+        self._do(lambda: self.b.download(files, folder, **k))

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -17,6 +18,40 @@ from .youtube import SessionGone, Unclear
 STAGES = [1, 3, 10, 30]
 MAX_ATTEMPTS = 3
 RESEARCH_PER_RUN = 60  # 搜索次数；YouTube 每天默认 100 次
+
+
+class Ahead:
+    """在后台先下载下一部。只下载，不碰任务队列；失败了也没关系，轮到那一部时会正常再下一次。"""
+
+    def __init__(self, source, job, box):
+        self.key, self.loud, self.stop = job["key"], threading.Event(), threading.Event()
+        self.thread = threading.Thread(target=self._run, args=(source, dict(job), box), daemon=True)
+        self.thread.start()
+
+    def _run(self, source, job, box):
+        try:
+            files = episodes.arrange(source.scan(job)["videos"], job["folder"])["files"]
+            for d, folder in places(files, box).items():
+                if not self.stop.is_set():
+                    source.fetch([f for f in files if f.get("dir", "") == d], folder, show=self.loud.is_set, stop=self.stop)
+        except Exception:
+            pass
+
+    def finish(self):
+        """轮到这一部了：开始显示进度，等它下完。"""
+        if self.thread.is_alive():
+            print("  这一部已经在后台下载，接着下…", flush=True)
+        self.loud.set()
+        self.thread.join()
+
+    def cancel(self):
+        self.stop.set()
+        self.thread.join()
+
+
+def places(files, box):
+    """百度上的每个子文件夹 → 本机的一个文件夹。"""
+    return {d: box / f"src{n}" for n, d in enumerate(dict.fromkeys(f.get("dir", "") for f in files))}
 
 
 def md5(path):
@@ -33,6 +68,7 @@ class Pipeline:
         self.work, self.premium, self.ask = Path(work), premium, ask
         self.searches, self.rivals = RESEARCH_PER_RUN, {}
         self.work.mkdir(parents=True, exist_ok=True)
+        self.ahead, self.queue = None, []
 
     # ---------- 准备 ----------
     def prepare(self):
@@ -123,6 +159,29 @@ class Pipeline:
                           .get(j["status"], "ready"))
         self.store.save()
 
+    # ---------- 提前下载 ----------
+    def look_ahead(self):
+        """这一部下载完了，拼接和上传时网络下行是空的，先下载下一部。"""
+        if self.ahead:
+            return
+        rows = self.store.rights()
+        for j in self.queue:
+            if j["status"] == "queued" and not j.get("video_id") and not j.get("paused") and not j.get("archived") \
+                    and not self.local(j) and self.store.allowed(rows.get(j["key"]))[0]:
+                print(f"  同时在后台下载下一部：{j['key']} {j['name']}", flush=True)
+                self.ahead = Ahead(self.source, j, self.work / j["key"])
+                return
+
+    def settle(self, key):
+        """开始下载之前，先等后台那份结束，保证同一时间只有一处在下载。"""
+        if self.ahead:
+            ahead, self.ahead = self.ahead, None
+            try:
+                ahead.finish() if ahead.key == key else ahead.cancel()
+            except BaseException:  # 用户按了停止
+                ahead.stop.set()
+                raise
+
     # ---------- 单部 ----------
     def one(self, j):
         key, rows = j["key"], self.store.rights()
@@ -143,6 +202,7 @@ class Pipeline:
             if not ok:
                 self.store.update(j, "rights", why, rights=why)
                 return "rights"
+            self.look_ahead()
             self.upload(j, local)
         elif not j.get("thumb") and not j.get("legacy"):
             self.package(j, row, self.local(j))
@@ -195,7 +255,8 @@ class Pipeline:
         gdrive.ensure_room(self.store, self.drive, self.source, self.yt, int(total * 1.05))
         self.store.update(j, "downloading", "开始下载")
         box, clips = self.work / j["key"], []
-        dirs = {d: box / f"src{n}" for n, d in enumerate(dict.fromkeys(f.get("dir", "") for f in files))}
+        dirs = places(files, box)
+        self.settle(j["key"])
         for attempt in (1, 2):
             for d, folder in dirs.items():
                 self.source.fetch([f for f in files if f.get("dir", "") == d], folder)
@@ -209,6 +270,7 @@ class Pipeline:
                 raise ItemError("文件损坏，重新下载后仍然损坏：" + "、".join(c.name for c in bad[:5]))
             print(f"  {len(bad)} 个文件损坏，重新下载")
         self.store.update(j, "merging", "开始拼接")
+        self.look_ahead()
         out = box / f"{j['key']}.mp4"
         try:
             seconds = vj.merge(clips, out, self.store.dir["work"] / j["key"])
@@ -218,8 +280,7 @@ class Pipeline:
         if seconds > vj.YT_MAX_SECONDS or out.stat().st_size > vj.YT_MAX_BYTES:
             raise ItemError(f"超过 YouTube 上限（12 小时 / 256 GB）：{vj.hms(seconds)}")
         dest = self.store.dir["ready"] / f"{j['key']}.mp4"
-        self.copy(out, dest)
-        digest = md5(out)
+        digest = self.copy(out, dest)
         if digest != j.get("md5"):
             j["session"] = None  # 文件变了，旧的上传进度不能接着用
         self.store.update(j, "ready", f"拼好了，全长 {vj.hms(seconds)}", md5=digest, size=out.stat().st_size,
@@ -242,15 +303,21 @@ class Pipeline:
 
     @staticmethod
     def copy(src, dest):
+        """存到 Drive，顺便算出 md5（不用再读一遍）。"""
+        h = hashlib.md5()
         tmp = dest.with_name(dest.name + ".复制中")
         try:
-            shutil.copyfile(src, tmp)
+            with open(src, "rb") as i, open(tmp, "wb") as o:
+                while b := i.read(8 << 20):
+                    h.update(b)
+                    o.write(b)
         except OSError as e:
             tmp.unlink(missing_ok=True)
             raise SystemPause(f"存到 Drive 失败，可能空间不够：{e.strerror}") from None
         if tmp.stat().st_size != src.stat().st_size:
             raise SystemPause("存到 Drive 时不完整，可能空间不够")
         os.replace(tmp, dest)
+        return h.hexdigest()
 
     # ---------- 资料 ----------
     def research(self, j, row, synopsis=""):
@@ -433,6 +500,7 @@ class Pipeline:
                         print(f"\n✅ 第 {number} 批通过，自动进入第 {now} 批" + (f"（{size} 部）" if size else "（全部剩余）"))
                         number, misses = now, 0
                     self.store.data["stage"] = {"now": now, "size": size, "failed": misses}
+                self.queue = jobs[n:]
                 print(f"\n━━━ {n}/{len(jobs)}　{j['key']} {j['name']} ━━━", flush=True)
                 try:
                     out["rights" if self.one(j) == "rights" else "done"].append(j["key"])
@@ -452,6 +520,9 @@ class Pipeline:
             out["paused"] = str(e)
             self.store.data["pause"] = {"reason": str(e), "time": st.now()}
             print("\n⏸ 已暂停，进度已保存：", e)
+        finally:
+            self.queue = []
+            self.settle(None)
         self.recover()
         try:
             self.store.data["quota"] = dict(zip(("used", "total"), self.drive.quota()))

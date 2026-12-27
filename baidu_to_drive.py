@@ -1,6 +1,6 @@
 """百度网盘文件夹 -> 按顺序拼好 -> Google Drive。在 Colab 里运行，不经过手机。"""
 import json, os, re, shutil, time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import requests
 import video_joiner as vj
@@ -183,24 +183,28 @@ def links(files):
     return out
 
 
-def fetch(url, dest, size):
+def fetch(url, dest, size, http=requests, tries=8, stop=None):
     if dest.exists() and dest.stat().st_size == size:
         return
     part, err = dest.with_name(dest.name + ".part"), ""
-    for n in range(8):
+    for n in range(tries):
+        if stop and stop.is_set():
+            raise Stop("已停止下载")
         have = part.stat().st_size if part.exists() else 0
         if have > size:
             part.unlink()
             have = 0
         try:
             if have < size:
-                with requests.get(url, params={"access_token": TOKEN}, headers={**UA, "Range": f"bytes={have}-"},
-                                  stream=True, timeout=(20, 60)) as r:
+                with http.get(url, params={"access_token": TOKEN}, headers={**UA, "Range": f"bytes={have}-"},
+                              stream=True, timeout=(20, 60)) as r:
                     if r.status_code not in (200, 206):
                         raise OSError(f"百度返回 {r.status_code}")
                     with open(part, "ab" if r.status_code == 206 else "wb") as o:
                         for c in r.iter_content(1 << 20):
                             o.write(c)
+                            if stop and stop.is_set():
+                                raise Stop("已停止下载")
             if part.stat().st_size == size:
                 os.replace(part, dest)
                 return
@@ -212,7 +216,13 @@ def fetch(url, dest, size):
     raise Stop(f"{dest.name} 下载失败（{err}）。再运行一次会接着下")
 
 
-def download(files, folder):
+FAST, SAFE = 8, 4  # 同时下载几个文件；百度嫌多时自动退回 SAFE
+lanes = FAST
+
+
+def download(files, folder, show=lambda: True, stop=None):
+    """show() 为假时不打印进度（后台下载用）；stop 是可以随时喊停的 Event。"""
+    global lanes
     folder.mkdir(parents=True, exist_ok=True)
     url, total = links(files), sum(f["size"] for f in files)
     lost = [f["server_filename"] for f in files if f["fs_id"] not in url]
@@ -221,18 +231,38 @@ def download(files, folder):
     have = sum(p.stat().st_size for f in files for p in [folder / f["server_filename"]] if p.exists())
     if shutil.disk_usage(folder).free < total * 2.5 - have:
         raise Stop("云端空间不够装这部剧")
-    t0, done, bad = time.time(), 0, []
-    with ThreadPoolExecutor(4) as ex:
-        jobs = [(f, ex.submit(fetch, url[f["fs_id"]], folder / f["server_filename"], f["size"])) for f in files]
-        for n, (f, j) in enumerate(jobs, 1):
-            try:
-                j.result()
-                done += f["size"]
-            except Stop as e:
-                bad.append(str(e))
-            print(f"\r  下载 {n}/{len(files)}  {done / 1e6:.0f}/{total / 1e6:.0f} MB  "
-                  f"{done / 1e6 / max(1, time.time() - t0):.1f} MB/秒", end="", flush=True)
-    print()
+    t0, sizes, todo = time.time(), {}, files
+    while True:
+        bad, again, width = [], [], lanes
+        # 共用连接：几百个小文件不用每个都重新握手
+        http = requests.Session()
+        http.mount("https://", requests.adapters.HTTPAdapter(pool_maxsize=width))
+        ex = ThreadPoolExecutor(width)
+        try:
+            jobs = {ex.submit(fetch, url[f["fs_id"]], folder / f["server_filename"], f["size"], http,
+                              3 if width > SAFE else 8, stop): f for f in todo}
+            for j in as_completed(jobs):
+                f = jobs[j]
+                try:
+                    j.result()
+                    sizes[f["fs_id"]] = f["size"]
+                except Stop as e:
+                    bad.append(str(e))
+                    again.append(f)
+                if show():
+                    done = sum(sizes.values())
+                    print(f"\r  下载 {len(sizes)}/{len(files)}  {done / 1e6:.0f}/{total / 1e6:.0f} MB  "
+                          f"{max(0, done - have) / 1e6 / max(1, time.time() - t0):.1f} MB/秒  ", end="", flush=True)
+        finally:
+            ex.shutdown(cancel_futures=True)
+            http.close()
+        if not bad or width <= SAFE or stop and stop.is_set():
+            break
+        lanes, todo = SAFE, again
+        if show():
+            print(f"\n  {len(again)} 个文件没下好，改用 {SAFE} 条线路接着下")
+    if show():
+        print()
     if bad:
         raise Stop("\n".join(bad[:5]))
 

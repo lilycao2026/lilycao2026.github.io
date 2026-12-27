@@ -132,6 +132,66 @@ def test_download_resumes_after_cut(w):
     assert w.pipe().run("001")["done"] == ["001"]
 
 
+def test_next_drama_downloads_while_this_one_works(w, monkeypatch):
+    w.drama("001.甲（2集）")
+    w.drama("002.乙（2集）")
+    w.drama("003.没授权（2集）")
+    w.allow("001-002")
+    p, seen, real = w.pipe(), [], pl.Pipeline.upload
+
+    def upload(self, j, path):
+        if j["key"] == "001":  # 上传第一部时，第二部已经在后台下
+            assert self.ahead.key == "002"
+            self.ahead.thread.join()
+            seen.append(sorted(f.name for f in (self.work / "002").rglob("*.mp4")))
+        return real(self, j, path)
+    monkeypatch.setattr(pl.Pipeline, "upload", upload)
+    out = p.run("ALL")
+    assert out["done"] == ["001", "002"] and seen == [["1.mp4", "2.mp4"]] and p.ahead is None
+    assert not (p.work / "003").exists()
+    want = sum(f.stat().st_size for d in ("001.甲（2集）", "002.乙（2集）") for f in (w.cloud / "我的资源" / d).iterdir())
+    assert w.bd.served <= want  # 没有重复下载
+
+
+def test_failed_background_download_is_retried(w, monkeypatch):
+    w.drama("001.甲（2集）")
+    w.drama("002.乙（2集）")
+    w.allow()
+    real = b.download
+    monkeypatch.setattr(b, "download", lambda f, d, **k: (_ for _ in ()).throw(b.Stop("x")) if k else real(f, d))
+    assert w.pipe().run("ALL")["done"] == ["001", "002"]
+
+
+def test_stop_cancels_background_download(w, monkeypatch):
+    """按停止后，后台不能继续写文件，否则重新运行时两边会写同一个文件。"""
+    w.drama("001.甲（2集）")
+    w.drama("002.乙（2集）")
+    w.allow()
+
+    def stopped(*a):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(pl.Pipeline, "upload", stopped)
+    p, made, real = w.pipe(), [], pl.Ahead
+    monkeypatch.setattr(pl, "Ahead", lambda *a: made.append(real(*a)) or made[-1])
+    with pytest.raises(KeyboardInterrupt):
+        p.run("ALL")
+    assert made and not made[0].thread.is_alive() and made[0].stop.is_set()
+
+
+def test_download_falls_back_to_fewer_lanes(w, monkeypatch, tmp_path):
+    d, seen, real = w.drama("001.甲（3集）", 3, poster=False), [], b.fetch
+
+    def fetch(url, dest, size, http, tries, stop):
+        seen.append(tries)
+        if tries == 3:
+            raise b.Stop("百度返回 403")
+        return real(url, dest, size, http, tries, stop)
+    monkeypatch.setattr(b, "lanes", b.FAST)
+    monkeypatch.setattr(b, "fetch", fetch)
+    b.download(b.ls("/我的资源/001.甲（3集）"), tmp_path / "x")
+    assert seen == [3] * 3 + [8] * 3 and b.lanes == b.SAFE and len(list((tmp_path / "x").glob("*.mp4"))) == 3
+
+
 @pytest.mark.parametrize("fault", ["drop", "lost"])
 def test_upload_survives_network(w, fault):
     w.drama("001.甲")
