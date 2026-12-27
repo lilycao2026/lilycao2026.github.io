@@ -21,6 +21,7 @@ import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import BoundedSemaphore
 from fractions import Fraction
 from pathlib import Path
 
@@ -39,7 +40,11 @@ DEFAULTS = {
     "description": "",
     "delete_merged_after_upload": False,
 }
-WORKERS = max(2, min(4, os.cpu_count() or 2))
+CPU_COUNT = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 2)
+WORKERS = max(1, min(4, CPU_COUNT))
+ENCODE_WORKERS = max(1, min(2, CPU_COUNT // 2))
+ENCODE_THREADS = max(1, CPU_COUNT // ENCODE_WORKERS)
+_CPU_SLOTS = BoundedSemaphore(ENCODE_WORKERS)
 YT_MAX_SECONDS = 12 * 3600
 YT_MAX_BYTES = 256 * 1000 ** 3
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
@@ -261,7 +266,15 @@ def encode(cmd, part):
             return ffmpeg(fill(on_gpu))
         except JobError:
             print("  GPU 转码失败，这一集改用 CPU", flush=True)
-    ffmpeg(fill(on_cpu))
+    with _CPU_SLOTS:
+        args = fill(on_cpu)
+        # Limit decoder, filter and encoder pools separately on small Colab VMs.
+        args = ["-threads", str(ENCODE_THREADS), "-filter_threads", str(ENCODE_THREADS), *args[:-1],
+                "-threads:v", str(ENCODE_THREADS), args[-1]]
+        if mark == "ENC265":
+            n = args.index("-x265-params") + 1
+            args[n] += f":pools={ENCODE_THREADS}:frame-threads=1"
+        ffmpeg(args)
 
 
 def convert(cmd, part, info, cache):
@@ -270,7 +283,11 @@ def convert(cmd, part, info, cache):
     if cache:
         src = info["path"]
         # 参数里去掉临时路径，换了设置或换了原片就不会误用旧的
-        tag = json.dumps([src.name, src.stat().st_size, [c for c in cmd if c != str(src)]], ensure_ascii=False)
+        digest = hashlib.sha256()
+        with src.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+        tag = json.dumps(["v2", src.name, digest.hexdigest(), [c for c in cmd if c != str(src)]], ensure_ascii=False)
         keep = cache / (hashlib.md5(tag.encode()).hexdigest() + part.suffix)
         if keep.exists():
             shutil.copyfile(keep, part)
@@ -278,15 +295,20 @@ def convert(cmd, part, info, cache):
     encode(cmd, part)
     if keep:
         cache.mkdir(parents=True, exist_ok=True)
-        tmp = keep.with_name(keep.name + ".new")
-        shutil.copyfile(part, tmp)
-        os.replace(tmp, keep)
+        fd, name = tempfile.mkstemp(prefix=keep.name + ".", suffix=".new", dir=cache)
+        os.close(fd)
+        tmp = Path(name)
+        try:
+            shutil.copyfile(part, tmp)
+            os.replace(tmp, keep)
+        finally:
+            tmp.unlink(missing_ok=True)
     return False
 
 
 def run_all(one, infos, label):
     """同时处理几集，每做完一集显示进度和预计剩余时间；有一集失败就不再开始后面的。"""
-    t0, total, done = time.time(), sum(i["duration"] for i in infos), 0
+    t0, total, done = time.monotonic(), sum(i["duration"] for i in infos), 0
     parts = [None] * len(infos)
     ex = ThreadPoolExecutor(WORKERS)
     try:
@@ -295,7 +317,7 @@ def run_all(one, infos, label):
             n = jobs[job]
             parts[n] = job.result()
             done += infos[n]["duration"]
-            left = (time.time() - t0) * (total - done) / done
+            left = max(0, (time.monotonic() - t0) * (total - done) / done)
             print(f"\r  {label} {count}/{len(infos)}，约剩 {hms(left)}   ", end="", flush=True)
     finally:
         ex.shutdown(cancel_futures=True)
