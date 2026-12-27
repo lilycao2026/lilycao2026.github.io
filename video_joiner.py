@@ -358,8 +358,11 @@ def packets(path):
 COPYABLE = {"h264": ("h264_mp4toannexb", "ENC", 1), "hevc": ("hevc_mp4toannexb", "ENC265", 3)}
 
 
+NEAR = 0.9  # 画面面积只差 10% 以内（如 1882x1080 和 1920x1080）算一样清晰
+
+
 def pick_base(infos):
-    """选一种格式当标准，让需要重新编码的画面最少；画质更高的几集绝不缩小。"""
+    """选一种格式当标准，让需要重新编码的画面最少；明显更清晰的几集绝不缩小。"""
     total, area = sum(i["duration"] for i in infos), max(i["w"] * i["h"] for i in infos)
     best, why = None, []
     for key in dict.fromkeys(i["vkey"] for i in infos):
@@ -370,7 +373,7 @@ def pick_base(infos):
         if codec not in COPYABLE or rotation or not fps or not (
                 pix == "yuv420p" or pix == "yuv420p10le" and len(same) == len(infos)):
             why.append(f"{name}：这种格式不能原样拼")
-        elif same[0]["w"] * same[0]["h"] < area:
+        elif same[0]["w"] * same[0]["h"] < area * NEAR:
             why.append(f"{name}：有几集分辨率更高，会降低它们的画质")
         elif odd * COPYABLE[codec][2] >= total:
             why.append(f"{name}：其余几集转换起来更慢")
@@ -448,7 +451,7 @@ def merge(clips, out, cache=None):
         infos = list(ex.map(probe, clips))
         list(ex.map(check_complete, infos))
     want = {"audio": any(i["a"] is not None for i in infos),
-            "area": max(i["path_area"] for i in infos)}
+            "area": int(max(i["path_area"] for i in infos) * NEAR)}
     expected = sum(i["duration"] for i in infos)
     size = sum(c.stat().st_size for c in clips)
     if shutil.disk_usage(out.parent).free < size * 1.2:

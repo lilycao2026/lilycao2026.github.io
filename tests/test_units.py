@@ -271,6 +271,11 @@ def test_mixed_formats_convert_the_fewest(clips, tmp_path, monkeypatch):
     done.clear()
     vj.merge([clips["a"], clips["big"]], tmp_path / "2.mp4")
     assert done == [str(clips["a"])]
+    # 尺寸只差一点点：不能因为少数几集略宽就把大多数重新编码
+    done.clear()
+    wide = clip(tmp_path / "w.mp4", 2, "368x640")
+    vj.merge([clips["b"], wide, clips["a"]], tmp_path / "3.mp4")
+    assert done == [str(wide)] and vj.probe(tmp_path / "3.mp4")["w"] == 360
 
 
 def test_merge_keeps_proportions(clips, tmp_path):
