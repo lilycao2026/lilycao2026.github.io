@@ -7,13 +7,18 @@ from pathlib import Path
 from . import colab, pipeline, cover, SystemPause, ItemError
 
 BOX = Path("/content/drive/MyDrive/BL上传")
-ROOT = "/BL资源"
+ROOT = "/我的资源/BL"
+LIBRARY = "/我的资源/海外短剧更新汇总"
 CHANNEL = "BL Romance Theatre"
 
 
 def configure():
     import baidu_to_drive as b
     b.START = ROOT
+    # Only selected folders are scanned in the first phase. Never fall back to Taotao.
+    def selected_folders():
+        return sorted((i for i in b.ls(ROOT) if i["isdir"]), key=lambda i: b.vj.natural_key(i["server_filename"]))
+    b.folders = selected_folders
     colab.BOX = BOX
     colab.CHANNEL_LABEL = CHANNEL
     colab.WORK_DIR = "/content/搬运中/bl"
