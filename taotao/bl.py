@@ -13,6 +13,8 @@ CHANNEL = "BL Romance Theatre"
 
 
 def configure():
+    if getattr(colab, '_bl_configured', False):
+        return
     import baidu_to_drive as b
     b.START = ROOT
     colab.BOX = BOX
@@ -27,7 +29,7 @@ def configure():
         if not key.exists() and shared.is_file():
             shutil.copyfile(shared, key)
         yt = original_youtube()
-        items = yt.get("channels", part="snippet", mine="true").get("items", [])
+        items = yt.get("channels", part="snippet,contentDetails", mine="true").get("items", [])
         if len(items) != 1 or items[0]["snippet"]["title"] != CHANNEL:
             raise SystemPause("YouTube 频道不匹配；请仅删除 BL上传/token.json 后重新选择 BL Romance Theatre")
         pin = BOX / "channel_id.txt"
@@ -40,6 +42,8 @@ def configure():
             raise SystemPause("Channel ID 不匹配，未上传任何视频")
         if not pin.exists():
             pin.write_text(expected)
+        yt.uploads = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+        yt.channel = lambda: CHANNEL
         return yt
     colab.youtube = checked_youtube
 
@@ -85,6 +89,7 @@ def configure():
             finally:
                 self.yt.start = start
     pipeline.Pipeline = BLPipeline
+    colab._bl_configured = True
 
 
 def start(which="ALL", premium=False):
