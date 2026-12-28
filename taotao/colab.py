@@ -96,6 +96,7 @@ def start(which="ALL", premium=False):
     from .pipeline import Pipeline
     from .sources import BaiduSource
     lock = None
+    acquired = False
     try:
         mount()
         fonts()
@@ -105,12 +106,15 @@ def start(which="ALL", premium=False):
             owner_file.write_text(uuid.uuid4().hex)
         lock = RunLock(store, owner_file.read_text())
         lock.acquire()
+        acquired = True
         store.reload()
         drive = drive_api()
         used, total = drive.quota()
         print(f"Google Drive：已用 {used / 1e9:.1f} GB" + (f" / {total / 1e9:.0f} GB" if total else ""))
         yt = youtube()
         channel = yt.channel()
+        if channel != CHANNEL_LABEL:
+            raise SystemPause(f"YouTube 频道不匹配：{channel}，预期 {CHANNEL_LABEL}；未上传任何视频")
         print("YouTube 频道：", channel)
         try:
             b.login()
@@ -126,7 +130,7 @@ def start(which="ALL", premium=False):
     except SystemPause as e:
         print("\n⏸", e)
     finally:
-        if lock:
+        if acquired:
             lock.release()
         try:
             from google.colab import drive as d
