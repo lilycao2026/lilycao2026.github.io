@@ -16,16 +16,31 @@ class Drive:
 
     def __init__(self, service=None, quota=None):
         self.service, self._quota = service, quota
+        self._cached = None
+        self._cached_at = 0
 
-    def quota(self):
-        """返回 (已用, 总量)；无限空间时总量是 None。读不到就停，不猜。"""
+    def quota(self, force=False):
+        """Reuse a recent successful reading; never guess when no fresh reading exists."""
         if self._quota:
             return self._quota()
-        try:
-            q = self.service.about().get(fields="storageQuota").execute(num_retries=4)["storageQuota"]
-            return int(q["usage"]), int(q["limit"]) if q.get("limit") else None
-        except Exception as e:
-            raise SystemPause(f"读不到 Google Drive 的真实空间（{type(e).__name__}），为避免写满先暂停") from None
+        if not force and self._cached is not None and time.monotonic() - self._cached_at < 60:
+            return self._cached
+        for attempt, delay in enumerate((0, 10, 30, 60)):
+            if delay:
+                print(f"  Google Drive 容量查询限流，等待 {delay} 秒后重试（{attempt}/3）", flush=True)
+                time.sleep(delay)
+            try:
+                q = self.service.about().get(fields="storageQuota").execute(num_retries=0)["storageQuota"]
+                self._cached = (int(q["usage"]), int(q["limit"]) if q.get("limit") else None)
+                self._cached_at = time.monotonic()
+                return self._cached
+            except Exception as e:
+                status = getattr(getattr(e, "resp", None), "status", None)
+                detail = str(e)
+                retryable = status in (429, 500, 502, 503, 504) or (
+                    status == 403 and any(x in detail for x in ("rateLimitExceeded", "userRateLimitExceeded")))
+                if not retryable or attempt == 3:
+                    raise SystemPause(f"Google Drive storageQuota 查询失败（HTTP {status or '未知'}，{type(e).__name__}），为避免写满先暂停") from None
 
     def percent(self, extra=0):
         used, total = self.quota()
@@ -33,6 +48,7 @@ class Drive:
 
     def purge(self, path):
         """真正释放空间。普通删除只是进回收站，仍然占配额，所以能用 API 时按文件 ID 永久删除。"""
+        self._cached = None
         path, size = Path(path), 0
         files = [path] if path.is_file() else [f for f in path.rglob("*") if f.is_file()] if path.exists() else []
         for f in files:
@@ -128,12 +144,17 @@ def cleanup(store, drive, source, yt, now=None, need=0):
 
 def ensure_room(store, drive, source, yt, need=0):
     """下载新任务前检查真实账户配额。"""
+    # Refresh at each new task, then reuse within this capacity check.
+    if isinstance(drive, Drive):
+        drive.quota(force=True)
     freed = cleanup(store, drive, source, yt, need=need)
     p = drive.percent(need)
     for _ in range(6 if freed else 0):  # 刚删完，Google 的用量数字可能要过一会儿才更新
         if p < STOP:
             break
         time.sleep(5)
+        if isinstance(drive, Drive):
+            drive.quota(force=True)
         p = drive.percent(need)
     if p >= STOP:
         raise SystemPause(f"Google Drive 放下这一部会用到 {p:.0f}%（上限 {STOP}%），已暂停新下载。"
