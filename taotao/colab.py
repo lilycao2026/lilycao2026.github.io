@@ -137,7 +137,27 @@ def start(which="ALL", premium=False):
             print("Drive 同步没有确认完成，请先别关页面：", type(e).__name__)
 
 
-def dashboard():
+def dashboard(root="/我的资源/桃桃"):
+    import baidu_to_drive as b
     from .dashboard import Dashboard
+    from .sources import BaiduSource
+    from . import ItemError
     mount()
+    b.START = root
+    store = Store(BOX)
+    lock = RunLock(store, uuid.uuid4().hex)
+    acquired = False
+    try:
+        lock.acquire()
+        acquired = True
+        b.login()
+        store.reload()
+        store.register(BaiduSource(b).titles())
+        store.sync_rights()
+        store.save()
+    except (SystemPause, ItemError, b.Stop) as e:
+        print(f"素材清单未刷新：{e}；显示已有记录。", flush=True)
+    finally:
+        if acquired:
+            lock.release()
     Dashboard(BOX).show()
