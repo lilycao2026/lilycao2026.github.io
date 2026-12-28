@@ -596,6 +596,16 @@ def merge(clips, out, cache=None, *, verified=None, quick_only=False):
             "area": int(max(i["path_area"] for i in infos) * NEAR)}
     expected = sum(i["duration"] for i in infos)
     size = sum(c.stat().st_size for c in clips)
+    # A complete standalone MP4 needs no concat or codec conversion.
+    if len(clips) == 1 and clips[0].suffix.lower() == ".mp4":
+        with tempfile.TemporaryDirectory(prefix=".tmp-", dir=out.parent) as tmp:
+            draft = Path(tmp) / "out.mp4"
+            shutil.copyfile(clips[0], draft)
+            if draft.stat().st_size != size:
+                raise JobError("单视频复制不完整")
+            os.replace(draft, out)
+        say("  单个完整 MP4，跳过拼接和转码，保留原画质")
+        return expected
     if shutil.disk_usage(out.parent).free < size * 1.2:
         raise JobError(f"硬盘空间不够，至少需要 {size * 1.2 / 1e9:.1f} GB")
     with tempfile.TemporaryDirectory(prefix=".tmp-", dir=out.parent) as tmp:
