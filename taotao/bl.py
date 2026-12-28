@@ -15,6 +15,8 @@ def configure():
     import baidu_to_drive as b
     b.START = ROOT
     colab.BOX = BOX
+    colab.CHANNEL_LABEL = CHANNEL
+    colab.WORK_DIR = "/content/搬运中/bl"
     # Never reuse the other channel's OAuth token.
     original_youtube = colab.youtube
     def checked_youtube():
