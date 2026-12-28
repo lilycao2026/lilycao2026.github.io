@@ -587,7 +587,7 @@ class Pipeline:
         # 汇总目录内的旧剧仍沿用原有续传及热度排序。
         def standalone(j):
             p = Path(j.get("path") or "")
-            return p.parent == Path("/我的资源/桃桃")
+            return p.parent == Path(getattr(self, "source_root", "/我的资源/桃桃"))
         direct = sorted((j for j in jobs if standalone(j)),
                         key=lambda j: vj.natural_key(j["folder"]))
         jobs = [j for j in jobs if not standalone(j)]
@@ -633,7 +633,7 @@ class Pipeline:
             jobs = self.store.select(text)
             if whole:
                 print("新版：根目录独立剧优先（按编号）", flush=True)
-                direct = [j for j in jobs if Path(j.get("path") or "").parent == Path("/我的资源/桃桃")]
+                direct = [j for j in jobs if Path(j.get("path") or "").parent == Path(getattr(self, "source_root", "/我的资源/桃桃"))]
                 for j in sorted(direct, key=lambda j: vj.natural_key(j["folder"])):
                     print(f"  独立剧 {j['key']} {j['folder']} | {j['status']} | {j.get('rights', '')}", flush=True)
                 print(f"独立剧共 {len(direct)} 部", flush=True)
