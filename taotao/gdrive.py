@@ -18,13 +18,14 @@ class Drive:
         self.service, self._quota = service, quota
         self._cached = None
         self._cached_at = 0
+        self._reserved = 0
 
     def quota(self, force=False):
         """Reuse a recent successful reading; never guess when no fresh reading exists."""
         if self._quota:
             return self._quota()
-        if not force and self._cached is not None and time.monotonic() - self._cached_at < 60:
-            return self._cached
+        if not force and self._cached is not None and time.monotonic() - self._cached_at < 300:
+            return (self._cached[0] + self._reserved, self._cached[1])
         for attempt, delay in enumerate((0, 10, 30, 60)):
             if delay:
                 print(f"  Google Drive 容量查询限流，等待 {delay} 秒后重试（{attempt}/3）", flush=True)
@@ -33,6 +34,7 @@ class Drive:
                 q = self.service.about().get(fields="storageQuota").execute(num_retries=0)["storageQuota"]
                 self._cached = (int(q["usage"]), int(q["limit"]) if q.get("limit") else None)
                 self._cached_at = time.monotonic()
+                self._reserved = 0
                 return self._cached
             except Exception as e:
                 status = getattr(getattr(e, "resp", None), "status", None)
@@ -144,9 +146,6 @@ def cleanup(store, drive, source, yt, now=None, need=0):
 
 def ensure_room(store, drive, source, yt, need=0):
     """下载新任务前检查真实账户配额。"""
-    # Refresh at each new task, then reuse within this capacity check.
-    if isinstance(drive, Drive):
-        drive.quota(force=True)
     freed = cleanup(store, drive, source, yt, need=need)
     p = drive.percent(need)
     for _ in range(6 if freed else 0):  # 刚删完，Google 的用量数字可能要过一会儿才更新
@@ -159,3 +158,7 @@ def ensure_room(store, drive, source, yt, need=0):
     if p >= STOP:
         raise SystemPause(f"Google Drive 放下这一部会用到 {p:.0f}%（上限 {STOP}%），已暂停新下载。"
                           "已经传好的成品都清理过了，请清理 Drive 里的其他文件或扩容，再点 Start 会接着做")
+    if isinstance(drive, Drive):
+        drive._reserved += max(0, need)
+
+
