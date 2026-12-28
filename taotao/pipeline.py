@@ -626,6 +626,12 @@ class Pipeline:
             whole = text.strip().upper() in ("ALL", "全部")
             retry = text.strip().upper() in ("RETRY", "重试")
             jobs = self.store.select(text)
+            if whole:
+                print("新版：根目录独立剧优先（按编号）", flush=True)
+                direct = [j for j in jobs if Path(j.get("path") or "").parent == Path("/我的资源")]
+                for j in sorted(direct, key=lambda j: vj.natural_key(j["folder"])):
+                    print(f"  独立剧 {j['key']} {j['folder']} | {j['status']} | {j.get('rights', '')}", flush=True)
+                print(f"独立剧共 {len(direct)} 部", flush=True)
             for j in jobs:  # 指明要做的一定重试；ALL 模式每部最多自动试 3 次
                 if j["status"] == "failed" and not j.get("gone") and not j.get("unclear") \
                         and j.get("yt_status") not in ("failed", "rejected") \
