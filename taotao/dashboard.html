@@ -27,7 +27,7 @@
  <div id="quota"></div><div class="msg" id="msg" role="status"></div>
  <details><summary>批量登记授权</summary>
   <p class="mute">只登记你真的拿到影片和海报发行授权的作品。登记后会自动进入上传队列。</p>
-  <div class="row"><input id="r-which" placeholder="编号：001-050 或 045,047" size="24" aria-label="编号"><input id="r-owner" placeholder="版权方" aria-label="版权方">
+  <div class="row"><input id="r-which" placeholder="勾选优先；或输入准确编号" size="24" aria-label="编号"><input id="r-owner" placeholder="版权方" aria-label="版权方">
   <input id="r-proof" placeholder="授权证明：合同编号或文件名" size="26" aria-label="授权证明"><input id="r-end" placeholder="到期日 2027-12-31" size="16" aria-label="到期日"><input id="r-price" placeholder="授权价格" size="10" aria-label="授权价格"></div>
   <div class="row"><label><input type="checkbox" id="r-ok"> 我确认这些作品的影片和海报都已取得发行授权</label><button class="b p" id="r-go">登记</button><button class="b" id="r-no">改为未确认</button></div>
  </details>
@@ -85,8 +85,9 @@ async function detail(k){open=k;const x=await call('detail',k),j=x.job,d=$('det'
 }
 async function load(){try{D=await call('data');draw()}catch(e){$('when').textContent='连线中断，请重新运行上面的格子'}}
 $('q').oninput=draw;$('all').onclick=()=>{const L=list();L.every(j=>sel.has(j.key))?L.forEach(j=>sel.delete(j.key)):L.forEach(j=>sel.add(j.key));draw()};
-$('r-go').onclick=()=>{if(!$('r-ok').checked)return say('⚠ 请先勾选确认');if(!$('r-which').value.trim())return say('⚠ 请填编号');act('rights',$('r-which').value,{'视频授权':'已确认','海报授权':'已确认','版权方':$('r-owner').value,'授权证明':$('r-proof').value,'到期日':$('r-end').value,'授权价格':$('r-price').value})};
-$('r-no').onclick=()=>$('r-which').value.trim()?act('rights',$('r-which').value,{'视频授权':'未确认','海报授权':'未确认'}):say('⚠ 请填编号');
+function rightsTargets(){return sel.size?[...sel]:$('r-which').value.trim()}
+$('r-go').onclick=()=>{if(!$('r-ok').checked)return say('⚠ 请先勾选确认');const w=rightsTargets();if(!w.length)return say('⚠ 请勾选作品或填编号');act('rights',w,{'视频授权':'已确认','海报授权':'已确认','版权方':$('r-owner').value,'授权证明':$('r-proof').value,'到期日':$('r-end').value,'授权价格':$('r-price').value})};
+$('r-no').onclick=()=>{const w=rightsTargets();if(!w.length)return say('⚠ 请勾选作品或填编号');if(confirm('确定撤销这些作品的授权确认？'))act('rights',w,{'视频授权':'未确认','海报授权':'未确认'})};
 load();setInterval(()=>{if(document.visibilityState=='visible')load()},30000);
 })();
 </script>
