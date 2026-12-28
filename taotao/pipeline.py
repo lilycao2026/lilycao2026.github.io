@@ -500,6 +500,11 @@ class Pipeline:
         poster = cover.pick_poster(got)
         if poster:
             origin = f"原始海报：{poster.name}"
+            safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", j["folder"])[:140]
+            archive = self.store.box / "08_原始海报" / (j["key"] + "_" + safe)
+            archive.mkdir(parents=True, exist_ok=True)
+            for n, original in enumerate(got):
+                shutil.copy2(original, archive / (f"{n+1:02d}_" + original.name))
         else:
             if not video:
                 raise ItemError("没有海报，成品也不在，做不了封面")
@@ -582,7 +587,7 @@ class Pipeline:
         # 汇总目录内的旧剧仍沿用原有续传及热度排序。
         def standalone(j):
             p = Path(j.get("path") or "")
-            return p.parent == Path("/我的资源")
+            return p.parent == Path("/我的资源/桃桃")
         direct = sorted((j for j in jobs if standalone(j)),
                         key=lambda j: vj.natural_key(j["folder"]))
         jobs = [j for j in jobs if not standalone(j)]
@@ -628,7 +633,7 @@ class Pipeline:
             jobs = self.store.select(text)
             if whole:
                 print("新版：根目录独立剧优先（按编号）", flush=True)
-                direct = [j for j in jobs if Path(j.get("path") or "").parent == Path("/我的资源")]
+                direct = [j for j in jobs if Path(j.get("path") or "").parent == Path("/我的资源/桃桃")]
                 for j in sorted(direct, key=lambda j: vj.natural_key(j["folder"])):
                     print(f"  独立剧 {j['key']} {j['folder']} | {j['status']} | {j.get('rights', '')}", flush=True)
                 print(f"独立剧共 {len(direct)} 部", flush=True)
