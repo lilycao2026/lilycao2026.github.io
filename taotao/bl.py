@@ -51,6 +51,11 @@ def configure():
     class BLPipeline(Base):
         source_root = ROOT
 
+        def look_ahead(self):
+            # BL uses complete MP4s; avoid unbounded background thread waits.
+            # Foreground processing retains normal download, QC and upload.
+            return None
+
         def package(self, j, row, video):
             super().package(j, row, video)
             name = j["name"]
