@@ -57,13 +57,33 @@ def configure():
             synopsis = row.get("剧情简介") or ""
             if not synopsis:
                 synopsis = (j.get("research") or {}).get("synopsis", "")
-            if re.search(r"[\u3400-\u9fff]", name):
-                try:
-                    name = colab.ask_ai("Translate this drama title into natural English. Output only the title, no invented plot: " + name).strip().strip('"')
-                except Exception as e:
-                    raise ItemError("英文标题生成失败；请重试") from e
-            if not name or re.search(r"[\u3400-\u9fff]", name):
-                raise ItemError("需要有效英文标题")
+            # Known selected titles do not depend on a live AI service.
+            known = {
+                "Alpha的秘密Beta伴侣": "The Alpha's Secret Beta Mate",
+                "冰球队长雇我陪他吃饭": "The Hockey Captain Hired Me as His Dinner Date",
+                "我的网恋前任是黑手党老大": "Help! My Online Ex Is a Mafia Boss",
+                "拳击冠军前任的秘密合约": "Secret Contract with My Boxing Champion Ex",
+                "睡在我旁边的那个直男": "The Straight Guy Sleeping Next to Me",
+                "他失聪后，他才说我爱你": "He Only Said I Love You After Losing His Hearing",
+                "亿万继承人的保镖男友": "The Billionaire Heir's Bodyguard Boyfriend",
+            }
+            source_name = name
+            name = next((v for k, v in known.items() if k in source_name), "")
+            if not name:
+                if not re.search(r"[\u3400-\u9fff]", source_name):
+                    name = source_name
+                else:
+                    for attempt in range(2):
+                        try:
+                            candidate = colab.ask_ai("Translate this drama title into natural English. Output only the title, no invented plot: " + source_name).strip().strip('"')
+                            if candidate and not re.search(r"[\u3400-\u9fff]", candidate):
+                                name = candidate
+                                break
+                        except Exception as exc:
+                            print(f"英文标题尝试 {attempt + 1}/2 失败: {type(exc).__name__}", flush=True)
+            if not name:
+                raise ItemError("待补英文标题；已归档成品保留，请重试")
+            print("英文标题: " + name, flush=True)
             description = name + "\n\nSubscribe to BL Romance Theatre for boys' love animated stories."
             if synopsis and synopsis != pipeline.research.U:
                 try:
