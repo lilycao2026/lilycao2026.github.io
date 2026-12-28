@@ -123,17 +123,34 @@ def ls(d):
             return out
 
 
+CHANNEL_LIBRARIES = {
+    "/我的资源/桃桃": "2026.12.24 AI短剧漫剧动漫更新汇总",
+    "/我的资源/BL": "海外短剧更新汇总",
+}
+
+
 def folders():
-    """Scan only the Taotao channel root; expand its explicitly named library."""
-    out = []
-    for i in ls(START):
-        if not i["isdir"]:
+    """Both channels: direct titles first, then children of their own library."""
+    root = START.rstrip("/")
+    library = CHANNEL_LIBRARIES.get(root)
+    if library is None:
+        raise Stop("未配置频道素材目录：" + root)
+    direct, nested = [], []
+    for item in ls(root):
+        if not item["isdir"]:
             continue
-        if i["server_filename"] == "2026.12.24 AI短剧漫剧动漫更新汇总":
-            out.extend(x for x in ls(i["path"]) if x["isdir"])
-        elif i["server_filename"] not in {"BL", "海外短剧更新汇总", "桃桃"}:
-            out.append(i)
-    return sorted(out, key=lambda i: (Path(i["path"]).parent != Path(START), vj.natural_key(i["server_filename"])))
+        if item["server_filename"] == library:
+            nested.extend(x for x in ls(item["path"]) if x["isdir"])
+        elif item["server_filename"] not in set(CHANNEL_LIBRARIES.values()) | {"桃桃", "BL"}:
+            direct.append(item)
+    out, seen = [], set()
+    for group in (direct, nested):
+        for item in sorted(group, key=lambda x: vj.natural_key(x["server_filename"])):
+            if item["fs_id"] not in seen:
+                seen.add(item["fs_id"])
+                out.append(item)
+    print(f"素材扫描：外层精选 {len(direct)} 部，总库 {len(nested)} 个目录", flush=True)
+    return out
 
 
 def show():
