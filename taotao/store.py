@@ -170,6 +170,10 @@ class Store:
             w.writerow({**rows[k], "编号": k})
         tmp = self.rights_file.with_name("授权清单.new")
         tmp.write_text(out.getvalue(), encoding="utf-8-sig")
+        if self.rights_file.exists():
+            backup = self.dir["rights"] / "历史备份"
+            backup.mkdir(exist_ok=True)
+            (backup / f"授权清单-{time.time_ns()}.csv").write_bytes(self.rights_file.read_bytes())
         os.replace(tmp, self.rights_file)
 
     def sync_rights(self):
@@ -235,8 +239,11 @@ class Store:
             for k in c["keys"]:
                 if k in rows:
                     rows[k].update({x: str(v) for x, v in args.items() if x in COLUMNS and x not in ("编号", "剧名")})
-                    if self.jobs.get(k, {}).get("status") == "rights":
-                        self.jobs[k]["status"] = "queued"
+                    j = self.jobs.get(k, {})
+                    ok, why = self.allowed(rows[k])
+                    j["rights"] = why
+                    if j.get("status") in ("rights", "queued"):
+                        j["status"] = "queued" if ok else "rights"
             self.write_rights(rows)
             return False
         for k in c["keys"]:
