@@ -12,6 +12,8 @@ from . import SystemPause
 from .store import RunLock, Store
 
 BOX = Path("/content/drive/MyDrive/YouTube上传")
+CHANNEL_LABEL = "桃桃漫劇"
+WORK_DIR = "/content/搬运中/taotao"
 CLIENT_ID = "95459253669-ujbhg5sb9sr7m0upuv2aofpvh49ejrvq.apps.googleusercontent.com"
 SCOPE = "https://www.googleapis.com/auth/youtube"
 OAUTH = "https://oauth2.googleapis.com/"
@@ -58,7 +60,7 @@ def youtube():
     d = requests.post(OAUTH + "device/code", data={"client_id": app["client_id"], "scope": SCOPE}, timeout=30).json()
     if "device_code" not in d:
         raise SystemPause(f"YouTube 授权没有开始：{d.get('error_description') or d.get('error')}")
-    print(f"\n打开 {d.get('verification_url') or d.get('verification_uri')}\n输入代码：{d['user_code']}\n选「桃桃漫劇」频道并同意，这里会自动继续。")
+    print(f"\n打开 {d.get('verification_url') or d.get('verification_uri')}\n输入代码：{d['user_code']}\n选「{CHANNEL_LABEL}」频道并同意，这里会自动继续。")
     end, wait = time.time() + d["expires_in"], d.get("interval", 5)
     while time.time() < end:
         time.sleep(wait)
@@ -114,7 +116,7 @@ def start(which="ALL", premium=False):
             b.login()
         except b.Stop as e:
             raise SystemPause(str(e)) from None
-        p = Pipeline(store, BaiduSource(b), yt, drive, "/content/搬运中/taotao", premium, ask_ai if premium else None)
+        p = Pipeline(store, BaiduSource(b), yt, drive, WORK_DIR, premium, ask_ai if premium else None)
         p.channel = channel
         out = p.run(which)
         if out["rights"]:
