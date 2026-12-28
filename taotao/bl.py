@@ -8,7 +8,7 @@ from . import colab, pipeline, cover, SystemPause, ItemError
 
 BOX = Path("/content/drive/MyDrive/BL上传")
 ROOT = "/我的资源/BL"
-LIBRARY = "/我的资源/海外短剧更新汇总"
+LIBRARY = ROOT + "/海外短剧更新汇总"
 CHANNEL = "BL Romance Theatre"
 
 
@@ -17,7 +17,7 @@ def configure():
     b.START = ROOT
     # Only selected folders are scanned in the first phase. Never fall back to Taotao.
     def selected_folders():
-        return sorted((i for i in b.ls(ROOT) if i["isdir"]), key=lambda i: b.vj.natural_key(i["server_filename"]))
+        return sorted((i for i in b.ls(ROOT) if i["isdir"] and i["path"].rstrip("/") != LIBRARY), key=lambda i: b.vj.natural_key(i["server_filename"]))
     b.folders = selected_folders
     colab.BOX = BOX
     colab.CHANNEL_LABEL = CHANNEL
