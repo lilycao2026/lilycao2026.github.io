@@ -126,7 +126,7 @@ def ls(d):
 def folders():
     """「我的资源」里的剧；「更新汇总」这种只装着很多文件夹的，展开一层。"""
     out = []
-    for i in (i for i in ls(START) if i["isdir"]):
+    for i in (i for i in ls(START) if i["isdir"] and not (START.rstrip("/") == "/我的资源" and i["server_filename"] in {"BL", "海外短剧更新汇总"})):
         items = ls(i["path"])
         inner = [x for x in items if x["isdir"]]
         out += inner if len(inner) >= 5 and len(inner) == len(items) else [i]
