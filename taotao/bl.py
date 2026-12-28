@@ -12,13 +12,25 @@ LIBRARY = ROOT + "/海外短剧更新汇总"
 CHANNEL = "BL Romance Theatre"
 
 
+def folders(b):
+    """Register selected titles and the explicitly named overseas library."""
+    direct = [i for i in b.ls(ROOT) if i["isdir"] and i["path"].rstrip("/") != LIBRARY]
+    library = [i for i in b.ls(LIBRARY) if i["isdir"]]
+    seen = set()
+    out = []
+    for group in (direct, library):
+        for i in sorted(group, key=lambda i: b.vj.natural_key(i["server_filename"])):
+            if i["fs_id"] not in seen:
+                seen.add(i["fs_id"])
+                out.append(i)
+    print(f"BL 素材：精选 {len(direct)} 部，总库 {len(library)} 个目录", flush=True)
+    return out
+
+
 def configure():
     import baidu_to_drive as b
     b.START = ROOT
-    # Only selected folders are scanned in the first phase. Never fall back to Taotao.
-    def selected_folders():
-        return sorted((i for i in b.ls(ROOT) if i["isdir"] and i["path"].rstrip("/") != LIBRARY), key=lambda i: b.vj.natural_key(i["server_filename"]))
-    b.folders = selected_folders
+    b.folders = lambda: folders(b)
     colab.BOX = BOX
     colab.CHANNEL_LABEL = CHANNEL
     colab.WORK_DIR = "/content/搬运中/bl"
@@ -49,6 +61,8 @@ def configure():
 
     Base = pipeline.Pipeline
     class BLPipeline(Base):
+        source_root = ROOT
+
         def package(self, j, row, video):
             super().package(j, row, video)
             name = j["name"]
@@ -95,5 +109,28 @@ def start(which="ALL", premium=False):
 
 
 def dashboard():
+    import baidu_to_drive as b
+    from .sources import BaiduSource
+    from .store import Store, RunLock
+    import uuid
     colab.BOX = BOX
+    colab.mount()
+    b.START = ROOT
+    b.folders = lambda: folders(b)
+    store = Store(BOX)
+    lock = RunLock(store, uuid.uuid4().hex)
+    acquired = False
+    try:
+        lock.acquire()
+        acquired = True
+        b.login()
+        store.reload()
+        store.register(BaiduSource(b).titles())
+        store.sync_rights()
+        store.save()
+    except (SystemPause, ItemError, b.Stop) as e:
+        print(f"素材清单未刷新：{e}；显示已有记录。", flush=True)
+    finally:
+        if acquired:
+            lock.release()
     colab.dashboard()
