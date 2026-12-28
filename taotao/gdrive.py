@@ -50,7 +50,6 @@ class Drive:
 
     def purge(self, path):
         """真正释放空间。普通删除只是进回收站，仍然占配额，所以能用 API 时按文件 ID 永久删除。"""
-        self._cached = None
         path, size = Path(path), 0
         files = [path] if path.is_file() else [f for f in path.rglob("*") if f.is_file()] if path.exists() else []
         for f in files:
@@ -70,6 +69,8 @@ class Drive:
             f.unlink(missing_ok=True)
         if path.is_dir():
             shutil.rmtree(path, ignore_errors=True)
+        if size:
+            self._cached = None
         return size
 
 
@@ -148,6 +149,9 @@ def ensure_room(store, drive, source, yt, need=0):
     """下载新任务前检查真实账户配额。"""
     freed = cleanup(store, drive, source, yt, need=need)
     p = drive.percent(need)
+    if p >= STOP and not freed and isinstance(drive, Drive):
+        drive.quota(force=True)
+        p = drive.percent(need)
     for _ in range(6 if freed else 0):  # 刚删完，Google 的用量数字可能要过一会儿才更新
         if p < STOP:
             break
