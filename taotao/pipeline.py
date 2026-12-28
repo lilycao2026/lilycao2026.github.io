@@ -578,6 +578,18 @@ class Pipeline:
 
     def rank(self, jobs):
         """先接着做半成品，再按调查结果排；同分按编号。"""
+        # 独立转存到「我的资源」的剧优先，按原文件夹编号自然排序。
+        # 汇总目录内的旧剧仍沿用原有续传及热度排序。
+        def standalone(j):
+            p = Path(j.get("path") or "")
+            return p.parent == Path("/我的资源")
+        direct = sorted((j for j in jobs if standalone(j)),
+                        key=lambda j: vj.natural_key(j["folder"]))
+        jobs = [j for j in jobs if not standalone(j)]
+        if direct:
+            print(f"优先处理根目录独立剧 {len(direct)} 部，按文件夹编号顺序。", flush=True)
+        if not jobs:
+            return direct
         rows = self.store.rights()
         # 其余的轮到时再查（package 里），不让下载干等
         queued = [j for j in jobs if j["status"] == "queued"]
@@ -593,7 +605,7 @@ class Pipeline:
             print(f"\r  已查 {n}/{len(new)}", end="", flush=True)
         if new:
             print()
-        return sorted(jobs, key=lambda j: (not (j.get("session") or j.get("video_path") or j.get("video_id")),
+        return direct + sorted(jobs, key=lambda j: (not (j.get("session") or j.get("video_path") or j.get("video_id")),
                                            -research.score(j), j["key"]))
 
     def stage(self):
