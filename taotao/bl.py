@@ -74,31 +74,16 @@ def configure():
             }
             source_name = name
             name = next((v for k, v in known.items() if k in source_name), "")
+            # Private staging: never block on external translation.
+            if not name and not re.search(r"[\u3400-\u9fff]", source_name):
+                name = source_name
             if not name:
-                if not re.search(r"[\u3400-\u9fff]", source_name):
-                    name = source_name
-                else:
-                    for attempt in range(2):
-                        try:
-                            candidate = colab.ask_ai("Translate this drama title into natural English. Output only the title, no invented plot: " + source_name).strip().strip('"')
-                            if candidate and not re.search(r"[\u3400-\u9fff]", candidate):
-                                name = candidate
-                                break
-                        except Exception as exc:
-                            print(f"英文标题尝试 {attempt + 1}/2 失败: {type(exc).__name__}", flush=True)
-            if not name:
-                raise ItemError("待补英文标题；已归档成品保留，请重试")
+                name = "TEST - " + j["key"]
+                print("待人工优化英文标题，继续 Private 上传", flush=True)
             print("英文标题: " + name, flush=True)
-            description = name + "\n\nSubscribe to BL Romance Theatre for boys' love animated stories."
-            if synopsis and synopsis != pipeline.research.U:
-                try:
-                    en = colab.ask_ai("Translate the following synopsis into English faithfully. Do not invent details. Output only the translation: " + synopsis).strip()
-                    if en and not re.search(r"[\u3400-\u9fff]", en):
-                        description = name + "\n\n" + en + "\n\nSubscribe to BL Romance Theatre."
-                except Exception:
-                    pass
-            title = (name[:85] + " | BL Drama")[:100]
-            self.store.update(j, title=title, description=description, tags=["BL Drama", "Boys Love", "BL Animation", "BL Romance", "taotao-" + j["key"]])
+            description = "Original title: " + source_name + "\n\nPrivate staging; review metadata before publication."
+            title = name[:100]
+            self.store.update(j, title=title, description=description, tags=["BL Drama", "Boys Love", "BL Romance", "taotao-" + j["key"]])
             poster = self.store.box / j["poster_path"]
             out = self.store.box / j["thumb"]
             cover.make(poster, name, {}, out)
