@@ -8,7 +8,7 @@ import video_joiner as vj
 API = "https://pan.baidu.com/rest/2.0/xpan/"
 OAUTH = "https://openapi.baidu.com/oauth/2.0/"
 UA = {"User-Agent": "pan.baidu.com"}
-START = "/我的资源"
+START = "/我的资源/桃桃"
 WORK = Path("/content/搬运中")
 OUT = Path("/content/drive/MyDrive/百度搬来")
 SAVED = Path("/content/drive/MyDrive/百度搬来/百度登录.json")
@@ -124,13 +124,16 @@ def ls(d):
 
 
 def folders():
-    """「我的资源」里的剧；「更新汇总」这种只装着很多文件夹的，展开一层。"""
+    """Scan only the Taotao channel root; expand its explicitly named library."""
     out = []
-    for i in (i for i in ls(START) if i["isdir"] and not (START.rstrip("/") == "/我的资源" and i["server_filename"] in {"BL", "海外短剧更新汇总"})):
-        items = ls(i["path"])
-        inner = [x for x in items if x["isdir"]]
-        out += inner if len(inner) >= 5 and len(inner) == len(items) else [i]
-    return sorted(out, key=lambda i: vj.natural_key(i["server_filename"]))
+    for i in ls(START):
+        if not i["isdir"]:
+            continue
+        if i["server_filename"] == "2026.12.24 AI短剧漫剧动漫更新汇总":
+            out.extend(x for x in ls(i["path"]) if x["isdir"])
+        elif i["server_filename"] not in {"BL", "海外短剧更新汇总", "桃桃"}:
+            out.append(i)
+    return sorted(out, key=lambda i: (Path(i["path"]).parent != Path(START), vj.natural_key(i["server_filename"])))
 
 
 def show():
