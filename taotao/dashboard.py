@@ -82,7 +82,7 @@ class Dashboard:
         from IPython.display import HTML, JSON, display
         for name in ("data", "detail", "act"):
             output.register_callback("taotao." + name, lambda *a, f=getattr(self, name): JSON({"r": f(*a)}))
-        display(HTML(page()))
+        display(HTML(page().replace("桃桃漫劇 Studio", "BL Romance Theatre Studio") if self.store.box.name == "BL上传" else page()))
 
 
 def page():
