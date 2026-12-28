@@ -500,7 +500,7 @@ class Pipeline:
         poster = cover.pick_poster(got)
         if poster:
             origin = f"原始海报：{poster.name}"
-            safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", j["folder"])[:140]
+            safe = re.sub(r'[^\w\- .（）()]', "_", j["folder"])[:140]
             archive = self.store.box / "08_原始海报" / (j["key"] + "_" + safe)
             archive.mkdir(parents=True, exist_ok=True)
             for n, original in enumerate(got):
