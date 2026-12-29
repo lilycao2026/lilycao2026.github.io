@@ -326,8 +326,10 @@ def encode(cmd, part):
         raise GPUUnavailable("需要视频转码，但 NVENC 不可用；跳过本任务，保留已有缓存")
     try:
         return ffmpeg(fill(on_gpu))
+    except DeferredJoin:
+        raise
     except JobError as e:
-        raise JobError(f"强制 GPU 模式：NVENC 编码失败，不回退 CPU：{e}") from e
+        raise DeferredJoin(f"强制 GPU 模式：NVENC 编码失败，不回退 CPU：{e}") from e
 
 
 def convert(cmd, part, info, cache):
@@ -339,6 +341,7 @@ def convert(cmd, part, info, cache):
         digest = hashlib.sha256()
         with src.open("rb") as f:
             for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                join_guard()
                 digest.update(chunk)
         tag = json.dumps(["v2", src.name, digest.hexdigest(), [c for c in cmd if c != str(src)]], ensure_ascii=False)
         keep = cache / (hashlib.md5(tag.encode()).hexdigest() + part.suffix)
@@ -732,6 +735,7 @@ def _merge(clips, out, cache=None, *, verified=None, quick_only=False):
             reencode(infos, draft, tmp, cache)
             check_output(draft, expected, len(clips), **want)
             check_seams(draft, infos)
+        join_guard()
         os.replace(draft, out)
     return expected
 
