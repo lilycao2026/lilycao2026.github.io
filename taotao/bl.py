@@ -50,6 +50,7 @@ def configure():
     Base = pipeline.Pipeline
     class BLPipeline(Base):
         source_root = ROOT
+        subscription_brand = 'bl'
 
         def look_ahead(self):
             # BL uses complete MP4s; avoid unbounded background thread waits.
