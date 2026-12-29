@@ -289,26 +289,18 @@ GPU_ENC265 = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21", 
 
 
 def encode(cmd, part):
-    """cmd 里的 "ENC"（H.264）或 "ENC265" 换成实际编码器；GPU 失败自动改用 CPU。"""
+    """强制 NVENC；失败立即报告，不回退 CPU。"""
     mark, on_gpu, on_cpu = ("ENC265", GPU_ENC265, CPU_ENC265) if "ENC265" in cmd else ("ENC", GPU_ENC, CPU_ENC)
 
     def fill(enc):
         n = cmd.index(mark)
         return cmd[:n] + enc + cmd[n + 1:] + [str(part)]
-    if gpu():
-        try:
-            return ffmpeg(fill(on_gpu))
-        except JobError:
-            say("  GPU 转码失败，这一集改用 CPU", flush=True)
-    with _CPU_SLOTS:
-        args = fill(on_cpu)
-        # Limit decoder, filter and encoder pools separately on small Colab VMs.
-        args = ["-threads", str(ENCODE_THREADS), "-filter_threads", str(ENCODE_THREADS), *args[:-1],
-                "-threads:v", str(ENCODE_THREADS), args[-1]]
-        if mark == "ENC265":
-            n = args.index("-x265-params") + 1
-            args[n] += f":pools={ENCODE_THREADS}:frame-threads={ENCODE_THREADS}"
-        ffmpeg(args)
+    if not gpu():
+        raise JobError("强制 GPU 模式：NVENC 不可用，停止编码，保留已有缓存")
+    try:
+        return ffmpeg(fill(on_gpu))
+    except JobError as e:
+        raise JobError(f"强制 GPU 模式：NVENC 编码失败，不回退 CPU：{e}") from e
 
 
 def convert(cmd, part, info, cache):
