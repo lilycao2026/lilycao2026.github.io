@@ -343,7 +343,7 @@ def convert(cmd, part, info, cache):
     if part.stat().st_size > max(info["path"].stat().st_size * 3, 2_000_000):
         part.unlink(missing_ok=True)
         raise JobError("新转码体积超过原片三倍，已停止；旧缓存保留")
-    if keep:
+    if keep and cache.name != "028":
         tmp = None
         try:
             cache.mkdir(parents=True, exist_ok=True)
@@ -645,7 +645,15 @@ def merge(clips, out, cache=None, *, verified=None, quick_only=False):
         tmp = Path(tmp)
         draft = tmp / "out.mp4"
         done = False
-        if len({i["sig"] for i in infos}) == 1:
+        # Resume 028 using the exact legacy full-conversion commands and cache keys.
+        resume = cache is not None and cache.name == "028" and any(cache.glob("*.ts"))
+        if resume:
+            say("  028 恢复模式：优先复用旧缓存，新分集限制码率")
+            reencode(infos, draft, tmp, cache)
+            check_output(draft, expected, len(clips), **want)
+            check_seams(draft, infos)
+            done = True
+        if not done and len({i["sig"] for i in infos}) == 1:
             try:
                 first = infos[0]
                 maps = ["-map", f"0:{first['v']}"]
