@@ -330,7 +330,19 @@ def convert(cmd, part, info, cache):
             except OSError:
                 shutil.copyfile(keep, part)
             return True
-    encode(cmd, part)
+    # Preserve the legacy cache key above. Only cache misses use the new budget.
+    # Estimate source total bitrate from actual bytes and duration; reserve audio.
+    duration = max(float(info["duration"]), 0.1)
+    source_rate = int(info["path"].stat().st_size * 8 / duration)
+    target = max(80000, int(source_rate * 1.15) - 192000)
+    peak = max(target, int(target * 1.5))
+    # Explicit bitrate options are appended after encoder defaults, for both CPU and GPU.
+    bounded = [*cmd[:-2], "-b:v", str(target), "-maxrate", str(peak),
+               "-bufsize", str(peak * 2), *cmd[-2:]]
+    encode(bounded, part)
+    if part.stat().st_size > max(info["path"].stat().st_size * 3, 2_000_000):
+        part.unlink(missing_ok=True)
+        raise JobError("新转码体积超过原片三倍，已停止；旧缓存保留")
     if keep:
         cache.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=keep.name + ".", suffix=".new", dir=cache)
@@ -339,6 +351,8 @@ def convert(cmd, part, info, cache):
         try:
             shutil.copyfile(part, tmp)
             os.replace(tmp, keep)
+        except OSError as e:
+            say(f"  Drive 缓存写入失败，保留本轮本地分集：{e}", flush=True)
         finally:
             tmp.unlink(missing_ok=True)
     return False
