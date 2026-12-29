@@ -54,6 +54,10 @@ class JobError(Exception):
     """一个文件夹处理失败；其他文件夹继续。"""
 
 
+class GPUUnavailable(JobError):
+    """需要视频转码但当前没有可用 GPU；跳过本任务。"""
+
+
 class StopUploads(Exception):
     """今天的额度用完等情况；没必要再试其他视频。"""
 
@@ -278,7 +282,7 @@ def gpu():
     if _GPU is None:
         _GPU = run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.2", "-pix_fmt", "yuv420p",
                     "-c:v", "h264_nvenc", "-f", "null", "-"]).returncode == 0
-        say("  转码方式：" + ("GPU（NVENC）" if _GPU else "CPU"), flush=True)
+        say("  转码方式：" + ("GPU（NVENC）" if _GPU else "无 GPU，仅允许无损拼接及音频转换"), flush=True)
     return _GPU
 
 
@@ -296,7 +300,7 @@ def encode(cmd, part):
         n = cmd.index(mark)
         return cmd[:n] + enc + cmd[n + 1:] + [str(part)]
     if not gpu():
-        raise JobError("强制 GPU 模式：NVENC 不可用，停止编码，保留已有缓存")
+        raise GPUUnavailable("需要视频转码，但 NVENC 不可用；跳过本任务，保留已有缓存")
     try:
         return ffmpeg(fill(on_gpu))
     except JobError as e:
@@ -542,8 +546,8 @@ def quick_merge(infos, out, workdir, cache=None, redo=()):
             return part, convert(cmd, part, i, cache)
         return part, False
 
-    if odd:
-        gpu()
+    if odd and not gpu():
+        raise GPUUnavailable(f"{odd} 集需要视频转码，当前无 GPU；跳过本任务，保留缓存")
     parts = run_all(one, infos, "处理", lambda i: id(i) in turn)
     say("  合成整部视频…", flush=True)
     join_ts(parts, infos, out, workdir)
@@ -639,7 +643,7 @@ def merge(clips, out, cache=None, *, verified=None, quick_only=False):
         done = False
         # Resume 028 using the exact legacy full-conversion commands and cache keys.
         resume = cache is not None and cache.name == "028" and any(cache.glob("*.ts"))
-        if resume:
+        if resume and gpu():
             say("  028 恢复模式：优先复用旧缓存，新分集限制码率")
             reencode(infos, draft, tmp, cache)
             check_output(draft, expected, len(clips), **want)
@@ -664,6 +668,8 @@ def merge(clips, out, cache=None, *, verified=None, quick_only=False):
             try:
                 quick_and_repair(infos, draft, tmp, cache, want)
                 done = True
+            except GPUUnavailable:
+                raise
             except JobError as e:
                 if quick_only:
                     raise
@@ -671,6 +677,8 @@ def merge(clips, out, cache=None, *, verified=None, quick_only=False):
                 for p in tmp.glob("*.ts"):
                     p.unlink()
         if not done:
+            if not gpu():
+                raise GPUUnavailable("需要完整视频转码，当前无 GPU；跳过本任务，保留缓存")
             reencode(infos, draft, tmp, cache)
             check_output(draft, expected, len(clips), **want)
             check_seams(draft, infos)
