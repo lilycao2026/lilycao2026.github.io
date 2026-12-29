@@ -290,8 +290,11 @@ class Pipeline:
             j["status"] = "review"
         self.move(j, "public" if j["status"] == "public" else "review")
         self.store.update(j, note="完成，等你在 Studio 核对版权后公开", error=None, attempts=0)
-        self.drive.purge(self.store.dir["work"] / key)
-        shutil.rmtree(self.work / key, ignore_errors=True)
+        if key == "028" and j.get("yt_status") != "processed":
+            print("  YouTube 尚未完成处理，保留 028 缓存及本地成片，待 Studio 确认后清理")
+        else:
+            self.drive.purge(self.store.dir["work"] / key)
+            shutil.rmtree(self.work / key, ignore_errors=True)
         return "done"
 
     def adopt(self, j, fresh):
@@ -325,7 +328,7 @@ class Pipeline:
         """得到质检过的完整 MP4，并在 Drive 02_待上传 存一份。"""
         done = self.local(j)
         local_out = self.work / j["key"] / f"{j['key']}.mp4"
-        if done and local_out.is_file() and local_out.stat().st_size == j.get("size") \
+        if (done or j.get("local_only")) and local_out.is_file() and local_out.stat().st_size == j.get("size") \
                 and j.get("md5") == md5(local_out):
             print("  本机成品完整，优先使用本机文件")
             self.scan(j)
@@ -389,14 +392,15 @@ class Pipeline:
             raise ItemError(f"超过 YouTube 上限（12 小时 / 256 GB）：{vj.hms(seconds)}")
         dest = self.store.dir["ready"] / f"{j['key']}.mp4"
         started = time.monotonic()
-        digest = self.copy(out, dest)
+        local_only = j["key"] == "028" and not j.get("keep")
+        digest = md5(out) if local_only else self.copy(out, dest)
         elapsed = max(.001, time.monotonic() - started)
-        print(f"  Drive 归档 {elapsed:.1f}s，{out.stat().st_size / 1e6 / elapsed:.1f} MB/s", flush=True)
+        print("  028 本地成片直接上传，不复制到 Drive" if local_only else f"  Drive 归档 {elapsed:.1f}s，{out.stat().st_size / 1e6 / elapsed:.1f} MB/s", flush=True)
         if digest != j.get("md5"):
             j["session"] = None  # 文件变了，旧的上传进度不能接着用
         self.store.update(j, "ready", f"拼好了，全长 {vj.hms(seconds)}", md5=digest, size=out.stat().st_size,
                           seconds=round(seconds), width=info["w"], height=info["h"], fingerprint=print_,
-                          video_path=str(dest.relative_to(self.store.box)))
+                          video_path=None if local_only else str(dest.relative_to(self.store.box)), local_only=local_only)
         for folder in dirs.values():
             shutil.rmtree(folder, ignore_errors=True)
         return out
