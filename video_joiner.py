@@ -54,7 +54,11 @@ class JobError(Exception):
     """一个文件夹处理失败；其他文件夹继续。"""
 
 
-class GPUUnavailable(JobError):
+class DeferredJoin(JobError):
+    """超出单剧处理预算，留待人工重试。"""
+
+
+class GPUUnavailable(DeferredJoin):
     """需要视频转码但当前没有可用 GPU；跳过本任务。"""
 
 
@@ -95,7 +99,19 @@ def halt(on):
                 p.kill()
 
 
+JOIN_LIMIT = 1800
+STALL_LIMIT = 300
+_join_deadline = None
+_join_abort = Event()
+
+
+def join_guard():
+    if _join_deadline is not None and (_join_abort.is_set() or time.monotonic() >= _join_deadline):
+        raise DeferredJoin("拼接超过30分钟预算或已取消")
+
+
 def run(cmd):
+    join_guard()
     with _live_lock:
         if _halt.is_set():
             raise JobError("已停止")
@@ -103,7 +119,14 @@ def run(cmd):
                              text=True, encoding="utf-8", errors="replace")
         _live.add(p)
     try:
-        out, err = p.communicate()
+        while True:
+            join_guard()
+            try:
+                out, err = p.communicate(timeout=5 if _join_deadline is not None else 300)
+                break
+            except subprocess.TimeoutExpired:
+                if _join_deadline is None:
+                    raise JobError("媒体检查或处理单次命令超过5分钟")
     except BaseException:
         p.kill()
         p.wait()
@@ -338,7 +361,7 @@ def convert(cmd, part, info, cache):
     encode(bounded, part)
     if part.stat().st_size > max(info["path"].stat().st_size * 3, 2_000_000):
         part.unlink(missing_ok=True)
-        raise JobError("新转码体积超过原片三倍，已停止；旧缓存保留")
+        raise DeferredJoin("新转码体积超过原片三倍，已停止；旧缓存保留")
     if keep and cache.name != "028":
         tmp = None
         try:
@@ -377,14 +400,19 @@ def run_all(one, infos, label, slow=lambda i: True):
     pools = {True: ThreadPoolExecutor(max(1, encoders)), False: ThreadPoolExecutor(max(1, WORKERS - encoders))}
     parts, t0 = [None] * len(infos), time.monotonic()
     reused = encoded = 0
+    last_progress = t0
     try:
         jobs = {pools[kinds[n]].submit(one, n, i): n for n, i in enumerate(infos)}
         pending = set(jobs)
         while pending:
             ready, pending = wait(pending, timeout=15, return_when=FIRST_COMPLETED)
+            join_guard()
             if not ready:
+                if time.monotonic() - last_progress >= STALL_LIMIT:
+                    raise DeferredJoin(f"{label}连续5分钟无分集完成：{sum(count.values())}/{len(infos)}")
                 say(f"  {label}仍在运行：{sum(count.values())}/{len(infos)}，等待分集完成，已耗时 {hms(time.monotonic() - t0)}", flush=True)
                 continue
+            last_progress = time.monotonic()
             for job in ready:
                 n = jobs[job]
                 parts[n], hit = job.result()
@@ -397,6 +425,12 @@ def run_all(one, infos, label, slow=lambda i: True):
                 say(f"\r  {label} {sum(count.values())}/{len(infos)}"
                     + f"（缓存复用 {reused}，本轮重新编码 {encoded}）"
                     + ("，缓存混合任务暂不估算剩余时间" if reused else ("，正在估算时间" if left is None else f"，约剩 {hms(left)}")) + "   ", end="", flush=True)
+            if not reused and left is not None and encoded >= 3 and time.monotonic() - t0 + left > JOIN_LIMIT:
+                raise DeferredJoin(f"{label}预计总耗时 {hms(time.monotonic()-t0+left)}，超过30分钟预算")
+    except BaseException:
+        if _join_deadline is not None:
+            _join_abort.set()
+        raise
     finally:
         for ex in pools.values():
             ex.shutdown(wait=False, cancel_futures=True)
@@ -607,6 +641,17 @@ def quick_and_repair(infos, draft, tmp, cache, want):
 
 
 def merge(clips, out, cache=None, *, verified=None, quick_only=False):
+    global _join_deadline
+    _join_abort.clear()
+    _join_deadline = time.monotonic() + JOIN_LIMIT
+    try:
+        return _merge(clips, out, cache, verified=verified, quick_only=quick_only)
+    finally:
+        _join_deadline = None
+        _join_abort.clear()
+
+
+def _merge(clips, out, cache=None, *, verified=None, quick_only=False):
     """quick_only：需要全部重新转码时直接报错，不做那件慢事。"""
     # Reuse checks from the same download attempt only if the files are unchanged.
     def identity(p):
@@ -662,18 +707,23 @@ def merge(clips, out, cache=None, *, verified=None, quick_only=False):
                     raise JobError("画面方向丢失")
                 say("  格式一致，直接拼接（无画质损失）")
                 done = True
+            except DeferredJoin:
+                raise
             except JobError as e:
                 say(f"  直接拼接不行，改用转换方式。原因: {e}")
         if not done:
             try:
                 quick_and_repair(infos, draft, tmp, cache, want)
                 done = True
-            except GPUUnavailable:
+            except DeferredJoin:
                 raise
             except JobError as e:
                 if quick_only:
                     raise
+                reason = str(e)
                 say(f"  快速拼接不行，改用全部转换（较慢）。原因: {e}")
+                if expected / 4 > JOIN_LIMIT:
+                    raise DeferredJoin(f"完整转码按4倍实时速度粗估 {hms(expected/4)}，超过30分钟预算；原因：{reason}") from e
                 for p in tmp.glob("*.ts"):
                     p.unlink()
         if not done:
