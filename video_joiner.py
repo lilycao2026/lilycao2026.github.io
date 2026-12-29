@@ -323,8 +323,12 @@ def convert(cmd, part, info, cache):
                 digest.update(chunk)
         tag = json.dumps(["v2", src.name, digest.hexdigest(), [c for c in cmd if c != str(src)]], ensure_ascii=False)
         keep = cache / (hashlib.md5(tag.encode()).hexdigest() + part.suffix)
-        if keep.exists():
-            shutil.copyfile(keep, part)
+        if keep.is_file() and keep.stat().st_size > 0:
+            # Keep a local alias: cleanup removes only the alias, never the cache.
+            try:
+                part.symlink_to(keep.resolve())
+            except OSError:
+                shutil.copyfile(keep, part)
             return True
     encode(cmd, part)
     if keep:
@@ -360,6 +364,7 @@ def run_all(one, infos, label, slow=lambda i: True):
         say(f"  编码并发：{encoders}，CPU 核数：{CPU_COUNT}，GPU：{gpu()}，NVENC 预设：P3", flush=True)
     pools = {True: ThreadPoolExecutor(max(1, encoders)), False: ThreadPoolExecutor(max(1, WORKERS - encoders))}
     parts, t0 = [None] * len(infos), time.monotonic()
+    reused = encoded = 0
     try:
         jobs = {pools[kinds[n]].submit(one, n, i): n for n, i in enumerate(infos)}
         pending = set(jobs)
@@ -370,13 +375,16 @@ def run_all(one, infos, label, slow=lambda i: True):
                 continue
             for job in ready:
                 n = jobs[job]
-                parts[n], k = job.result(), kinds[n]
+                parts[n], hit = job.result()
+                k = kinds[n]
+                reused += int(hit)
+                encoded += int(k and not hit)
                 count[k] += 1
                 done[k] += infos[n]["duration"]
                 left = time_left(time.monotonic() - t0, [(done[x], total[x]) for x in (True, False)])
                 say(f"\r  {label} {sum(count.values())}/{len(infos)}"
-                    + (f"（重新编码 {count[True]}/{sum(kinds)}）" if any(kinds) else "")
-                    + ("，正在估算时间" if left is None else f"，约剩 {hms(left)}") + "   ", end="", flush=True)
+                    + f"（缓存复用 {reused}，本轮重新编码 {encoded}）"
+                    + ("，缓存混合任务暂不估算剩余时间" if reused else ("，正在估算时间" if left is None else f"，约剩 {hms(left)}")) + "   ", end="", flush=True)
     finally:
         for ex in pools.values():
             ex.shutdown(wait=False, cancel_futures=True)
@@ -420,9 +428,10 @@ def reencode(infos, out, workdir, cache=None):
         cmd += ["-vf", vf, "-af", "aresample=48000:async=1:first_pts=0,apad",
                 "-t", f"{i['duration']:.3f}", "ENC", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                 "-f", "mpegts"]
-        if convert(cmd, part, i, cache):
+        hit = convert(cmd, part, i, cache)
+        if hit:
             say(f"\n    {i['path'].name}（上次做好的）", flush=True)
-        return part
+        return part, hit
 
     gpu()  # 先测好，免得几个线程同时测
     parts = run_all(one, infos, "转换")
@@ -505,7 +514,7 @@ def quick_merge(infos, out, workdir, cache=None, redo=()):
     def one(n, i):
         part, same = workdir / f"q{n:05d}.ts", id(i) not in turn
         if part.exists():
-            return part
+            return part, True
         cmd = ["-i", str(i["path"])]
         if i["a"] is None:
             cmd += ["-f", "lavfi", "-i", f"anullsrc=r={rate}:cl=stereo:d={i['duration']:.3f}",
@@ -522,8 +531,8 @@ def quick_merge(infos, out, workdir, cache=None, redo=()):
         else:
             cmd += ["-vf", vf, "-af", f"aresample={rate}:async=1:first_pts=0,apad", "-t", f"{i['duration']:.3f}",
                     enc, *aac, "-f", "mpegts"]
-            convert(cmd, part, i, cache)
-        return part
+            return part, convert(cmd, part, i, cache)
+        return part, False
 
     if odd:
         gpu()
