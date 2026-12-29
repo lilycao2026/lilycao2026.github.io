@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import video_joiner as vj
-from . import ItemError, SystemPause, cover, episodes, gdrive, meta, research, store as st
+from . import ItemError, SystemPause, cover, episodes, gdrive, meta, research, subscribe, store as st
 from .sources import fingerprint
 from .youtube import SessionGone, Unclear
 
@@ -109,6 +109,7 @@ def md5(path):
 
 
 class Pipeline:
+    subscription_brand = 'taotao'
     def __init__(self, store, source, yt, drive, work, premium=False, ask=None):
         self.store, self.source, self.yt, self.drive = store, source, yt, drive
         self.work, self.premium, self.ask = Path(work), premium, ask
@@ -389,6 +390,8 @@ class Pipeline:
 
     def finished(self, j, out, seconds, print_, dirs):
         """拼好的成品：检查上限，存 Drive，记进队列，删掉本机原片。"""
+        if not j.get('session') and not j.get('last_sent') and not j.get('kids'):
+            seconds += subscribe.append(out, self.subscription_brand)
         info = vj.probe(out)
         if seconds > vj.YT_MAX_SECONDS or out.stat().st_size > vj.YT_MAX_BYTES:
             raise ItemError(f"超过 YouTube 上限（12 小时 / 256 GB）：{vj.hms(seconds)}")
