@@ -344,17 +344,19 @@ def convert(cmd, part, info, cache):
         part.unlink(missing_ok=True)
         raise JobError("新转码体积超过原片三倍，已停止；旧缓存保留")
     if keep:
-        cache.mkdir(parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix=keep.name + ".", suffix=".new", dir=cache)
-        os.close(fd)
-        tmp = Path(name)
+        tmp = None
         try:
+            cache.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix=keep.name + ".", suffix=".new", dir=cache)
+            os.close(fd)
+            tmp = Path(name)
             shutil.copyfile(part, tmp)
             os.replace(tmp, keep)
         except OSError as e:
             say(f"  Drive 缓存写入失败，保留本轮本地分集：{e}", flush=True)
         finally:
-            tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
     return False
 
 
