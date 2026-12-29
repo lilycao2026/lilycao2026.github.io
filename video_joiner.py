@@ -315,7 +315,10 @@ CPU_ENC265 = ["-c:v", "libx265", "-preset", "ultrafast", "-crf", "20", "-x265-pa
 GPU_ENC265 = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21", "-b:v", "0"]
 
 
-def encode(cmd, part):
+CPU_CLIP_LIMIT = 5
+
+
+def encode(cmd, part, *, allow_cpu=False):
     """强制 NVENC；失败立即报告，不回退 CPU。"""
     mark, on_gpu, on_cpu = ("ENC265", GPU_ENC265, CPU_ENC265) if "ENC265" in cmd else ("ENC", GPU_ENC, CPU_ENC)
 
@@ -323,16 +326,21 @@ def encode(cmd, part):
         n = cmd.index(mark)
         return cmd[:n] + enc + cmd[n + 1:] + [str(part)]
     if not gpu():
+        if allow_cpu:
+            return ffmpeg(fill(on_cpu))
         raise GPUUnavailable("需要视频转码，但 NVENC 不可用；跳过本任务，保留已有缓存")
     try:
         return ffmpeg(fill(on_gpu))
     except DeferredJoin:
         raise
     except JobError as e:
+        if allow_cpu:
+            join_guard()
+            return ffmpeg(fill(on_cpu))
         raise DeferredJoin(f"强制 GPU 模式：NVENC 编码失败，不回退 CPU：{e}") from e
 
 
-def convert(cmd, part, info, cache):
+def convert(cmd, part, info, cache, *, allow_cpu=False):
     """转换一集。给了 cache 就存一份，断线后再运行可以直接用（换了 GPU/CPU 也能用）。"""
     keep = None
     if cache:
@@ -361,7 +369,7 @@ def convert(cmd, part, info, cache):
     # Explicit bitrate options are appended after encoder defaults, for both CPU and GPU.
     bounded = [*cmd[:-2], "-b:v", str(target), "-maxrate", str(peak),
                "-bufsize", str(peak * 2), *cmd[-2:]]
-    encode(bounded, part)
+    encode(bounded, part, allow_cpu=allow_cpu)
     if part.stat().st_size > max(info["path"].stat().st_size * 3, 2_000_000):
         part.unlink(missing_ok=True)
         raise DeferredJoin("新转码体积超过原片三倍，已停止；旧缓存保留")
@@ -516,7 +524,7 @@ def pick_base(infos):
             why.append(f"{name}：这种格式不能原样拼")
         elif same[0]["w"] * same[0]["h"] < area * NEAR:
             why.append(f"{name}：有几集分辨率更高，会降低它们的画质")
-        elif odd * COPYABLE[codec][2] >= total:
+        elif len(infos) - len(same) > CPU_CLIP_LIMIT and odd * COPYABLE[codec][2] >= total:
             why.append(f"{name}：其余几集转换起来更慢")
         elif best is None or odd * COPYABLE[codec][2] < best[0]:
             best = odd * COPYABLE[codec][2], key
@@ -580,11 +588,13 @@ def quick_merge(infos, out, workdir, cache=None, redo=()):
         else:
             cmd += ["-vf", vf, "-af", f"aresample={rate}:async=1:first_pts=0,apad", "-t", f"{i['duration']:.3f}",
                     enc, *aac, "-f", "mpegts"]
-            return part, convert(cmd, part, i, cache)
+            return part, convert(cmd, part, i, cache, allow_cpu=odd <= CPU_CLIP_LIMIT)
         return part, False
 
     if odd and not gpu():
-        raise GPUUnavailable(f"{odd} 集需要视频转码，当前无 GPU；跳过本任务，保留缓存")
+        if odd > CPU_CLIP_LIMIT:
+            raise GPUUnavailable(f"{odd} 集需要视频转码，超过 CPU 局部转码上限 {CPU_CLIP_LIMIT}；当前无 GPU，暂缓")
+        say(f"  仅 {odd} 集需要转码，允许 CPU 局部转换（保留时间预算）", flush=True)
     parts = run_all(one, infos, "处理", lambda i: id(i) in turn)
     say("  合成整部视频…", flush=True)
     join_ts(parts, infos, out, workdir)
