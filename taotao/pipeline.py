@@ -380,6 +380,8 @@ class Pipeline:
             with self.cpu:
                 self.look_ahead()
                 seconds = vj.merge(clips, out, self.store.dir["work"] / j["key"], verified=verified)
+        except vj.DeferredJoin:
+            raise
         except vj.JobError as e:
             raise ItemError(str(e)) from None
         print(f"  拼接及成品质检耗时 {time.monotonic() - started:.1f}s", flush=True)
@@ -675,6 +677,11 @@ class Pipeline:
                 print(f"\n━━━ {n}/{len(jobs)}　{j['key']} {j['name']} ━━━", flush=True)
                 try:
                     out["rights" if self.one(j) == "rights" else "done"].append(j["key"])
+                except vj.DeferredJoin as e:
+                    print(f'  ⏭ 暂缓 {j["key"]}：{e}', flush=True)
+                    self.store.update(j, 'failed', f'暂缓拼接：{e}', error=str(e)[:800], attempts=MAX_ATTEMPTS)
+                    out['failed'].append(j['key'])
+                    continue
                 except (ItemError, vj.JobError, OSError) as e:
                     if isinstance(e, OSError) and e.errno in (28, 122):
                         raise SystemPause("磁盘或 Drive 写满了") from None
