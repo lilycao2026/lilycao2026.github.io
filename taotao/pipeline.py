@@ -635,6 +635,10 @@ class Pipeline:
             whole = text.strip().upper() in ("ALL", "全部")
             retry = text.strip().upper() in ("RETRY", "重试")
             jobs = self.store.select(text)
+            if whole or retry:
+                if any(j['key'] == '028' for j in jobs):
+                    print('  跳过 028（暂缓处理；可单独指定 028 恢复）', flush=True)
+                jobs = [j for j in jobs if j['key'] != '028']
             if whole:
                 print("新版：根目录独立剧优先（按编号）", flush=True)
                 direct = [j for j in jobs if Path(j.get("path") or "").parent == Path(getattr(self, "source_root", "/我的资源/桃桃"))]
