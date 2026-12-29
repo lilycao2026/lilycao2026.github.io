@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from threading import BoundedSemaphore, Event, Lock, local
 from fractions import Fraction
 from pathlib import Path
@@ -283,9 +283,9 @@ def gpu():
 
 
 CPU_ENC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
-GPU_ENC = ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
+GPU_ENC = ["-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
 CPU_ENC265 = ["-c:v", "libx265", "-preset", "ultrafast", "-crf", "20", "-x265-params", "log-level=error"]
-GPU_ENC265 = ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0"]
+GPU_ENC265 = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21", "-b:v", "0"]
 
 
 def encode(cmd, part):
@@ -356,19 +356,27 @@ def run_all(one, infos, label, slow=lambda i: True):
     for k, i in zip(kinds, infos):
         total[k] += i["duration"]
     encoders = (2 if gpu() else ENCODE_WORKERS) if any(kinds) else 0
+    if encoders:
+        say(f"  编码并发：{encoders}，CPU 核数：{CPU_COUNT}，GPU：{gpu()}，NVENC 预设：P3", flush=True)
     pools = {True: ThreadPoolExecutor(max(1, encoders)), False: ThreadPoolExecutor(max(1, WORKERS - encoders))}
     parts, t0 = [None] * len(infos), time.monotonic()
     try:
         jobs = {pools[kinds[n]].submit(one, n, i): n for n, i in enumerate(infos)}
-        for job in as_completed(jobs):
-            n = jobs[job]
-            parts[n], k = job.result(), kinds[n]
-            count[k] += 1
-            done[k] += infos[n]["duration"]
-            left = time_left(time.monotonic() - t0, [(done[x], total[x]) for x in (True, False)])
-            say(f"\r  {label} {sum(count.values())}/{len(infos)}"
-                + (f"（重新编码 {count[True]}/{sum(kinds)}）" if any(kinds) else "")
-                + ("，正在估算时间" if left is None else f"，约剩 {hms(left)}") + "   ", end="", flush=True)
+        pending = set(jobs)
+        while pending:
+            ready, pending = wait(pending, timeout=15, return_when=FIRST_COMPLETED)
+            if not ready:
+                say(f"  {label}仍在运行：{sum(count.values())}/{len(infos)}，等待分集完成，已耗时 {hms(time.monotonic() - t0)}", flush=True)
+                continue
+            for job in ready:
+                n = jobs[job]
+                parts[n], k = job.result(), kinds[n]
+                count[k] += 1
+                done[k] += infos[n]["duration"]
+                left = time_left(time.monotonic() - t0, [(done[x], total[x]) for x in (True, False)])
+                say(f"\r  {label} {sum(count.values())}/{len(infos)}"
+                    + (f"（重新编码 {count[True]}/{sum(kinds)}）" if any(kinds) else "")
+                    + ("，正在估算时间" if left is None else f"，约剩 {hms(left)}") + "   ", end="", flush=True)
     finally:
         for ex in pools.values():
             ex.shutdown(wait=False, cancel_futures=True)
