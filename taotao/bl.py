@@ -87,7 +87,18 @@ def configure():
             complete = j.get("finished") is True
             pending = name.startswith("TEST - ")
             suffix = " | " + ("Full " if complete else "") + label
-            title = name if pending or len(name + suffix) > 100 else name + suffix
+            if pending:
+                title = name
+            elif re.search(r"[\u3400-\u9fff]", source_name):
+                prefix = j["key"] + " | "
+                original = re.sub(r"[<>]", "", source_name)
+                english = re.sub(r"[<>]", "", name)
+                # Reserve room for both languages within YouTube\'s title limit.
+                budget = 100 - len(prefix) - 3
+                original = original[:min(45, budget // 2)]
+                title = prefix + english[:budget - len(original)] + " | " + original
+            else:
+                title = name if len(name + suffix) > 100 else name + suffix
             title = re.sub(r"[<>]", "", title)[:100]
             blocks = [title, "Original title: " + source_name]
             synopsis = meta.clean_synopsis(synopsis)
