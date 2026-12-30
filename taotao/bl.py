@@ -4,7 +4,7 @@ import re
 import shutil
 from pathlib import Path
 
-from . import colab, pipeline, cover, SystemPause, ItemError
+from . import colab, pipeline, cover, meta, SystemPause, ItemError
 
 BOX = Path("/content/drive/MyDrive/BL上传")
 ROOT = "/我的资源/BL"
@@ -82,9 +82,33 @@ def configure():
                 name = "TEST - " + j["key"]
                 print("待人工优化英文标题，继续 Private 上传", flush=True)
             print("英文标题: " + name, flush=True)
-            description = "Original title: " + source_name + "\n\nPrivate staging; review metadata before publication."
-            title = name[:100]
-            self.store.update(j, title=title, description=description, tags=["BL Drama", "Boys Love", "BL Romance", "taotao-" + j["key"]])
+            ai = bool(re.search(r"\bAI\b", j.get("folder", ""), re.I))
+            label = "AI BL Drama" if ai else "BL Drama"
+            complete = j.get("finished") is True
+            pending = name.startswith("TEST - ")
+            suffix = " | " + ("Full " if complete else "") + label
+            title = name if pending or len(name + suffix) > 100 else name + suffix
+            title = re.sub(r"[<>]", "", title)[:100]
+            blocks = [title, "Original title: " + source_name]
+            synopsis = meta.clean_synopsis(synopsis)
+            if synopsis:
+                blocks.append(synopsis)
+            if complete:
+                blocks.append("Enjoy the complete story in one video.")
+            blocks.append("Subscribe to BL Romance Theatre for more Boys Love dramas and romance stories.\n"
+                          "https://www.youtube.com/channel/UCWv9jmwAqd9ULUi2IV3sPvQ?sub_confirmation=1")
+            blocks.append(("#AIBL " if ai else "") + "#BLDrama #BoysLove")
+            if pending:
+                blocks.append("Private staging; review English title and synopsis before publication.")
+            description = re.sub(r"[<>]", "", "\n\n".join(blocks))
+            tags = ["taotao-" + j["key"], "BL Drama", "Boys Love", "BL Romance"]
+            if ai:
+                tags += ["AI BL", "AI BL Drama"]
+            for pattern, tag in [(r"黑手党|mafia", "Mafia Romance"), (r"alpha|omega", "Omegaverse"),
+                                 (r"总裁|亿万|CEO|billionaire", "CEO Romance"), (r"前任|重逢|\bex\b", "Second Chance Romance")]:
+                if re.search(pattern, source_name + " " + name, re.I):
+                    tags.append(tag)
+            self.store.update(j, title=title, description=description, tags=tags)
             poster = self.store.box / j["poster_path"]
             out = self.store.box / j["thumb"]
             cover.make(poster, name, {}, out)
