@@ -405,7 +405,8 @@ class Pipeline:
 
     def finished(self, j, out, seconds, print_, dirs):
         """拼好的成品：检查上限，存 Drive，记进队列，删掉本机原片。"""
-        if os.getenv('TAOTAO_BURN_SUBSCRIBE') == '1' and not j.get('session') and not j.get('last_sent') and not j.get('kids'):
+        if os.getenv('TAOTAO_BURN_SUBSCRIBE', '1') == '1' and not j.get('session') and not j.get('last_sent') and not j.get('kids'):
+            print('  正在添加视频内订阅提醒（GPU，最多10分钟）', flush=True)
             seconds += subscribe.append(out, self.subscription_brand)
         info = vj.probe(out)
         if seconds > vj.YT_MAX_SECONDS or out.stat().st_size > vj.YT_MAX_BYTES:
