@@ -127,6 +127,8 @@ def best_frame(video, out, samples=36):
 
 def _words(text):
     """按词切开，换行时不把「空間」拆成两行；没装 jieba 就按字。"""
+    if not re.search(r"[\u3400-\u9fff]", text):
+        return re.findall(r"\S+\s*", text) or [text]
     try:
         with warnings.catch_warnings():  # jieba 自己的语法警告，看着像报错
             warnings.simplefilter("ignore")
