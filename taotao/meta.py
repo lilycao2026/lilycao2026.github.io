@@ -91,7 +91,7 @@ def title(name, info, tags):
     s = span(info)
     out = t + (f"【{s}】" if s else "")
     words = [g for g in tags if g not in out][:3]
-    for extra in (["｜" + " ".join(words)] if words else []) + ["｜漫劇"]:
+    for extra in ["｜漫劇"] + (["｜" + " ".join(words)] if words else []):
         if len(out + extra) <= TITLE_MAX:
             out += extra
     return clip(re.sub(r"[<>]", "", out), TITLE_MAX)
@@ -119,7 +119,7 @@ def description(name, info, tags, synopsis="", licensor="", authorized=False):
         blocks.append(eps)
     if tags and synopsis:
         blocks.append("題材：" + "、".join(tags))
-    blocks.append(f"歡迎訂閱「{CHANNEL}」，持續更新繁體中文漫劇。")
+    blocks.append(f"喜歡這類漫劇？歡迎免費訂閱「{CHANNEL}」，持續更新繁體中文漫劇。")
     blocks.append((f"版權方：{trad(licensor)}。" if licensor else "") + ("本影片經授權發佈，" if authorized else "")
                   + "版權歸原權利人所有，未經許可請勿轉載。")
     blocks.append(hashtags(tags))
@@ -133,9 +133,7 @@ def description(name, info, tags, synopsis="", licensor="", authorized=False):
 def video_tags(name, tags, marker):
     """YouTube 标签总长上限 500；marker 用来核实某部有没有传过。"""
     out, size = [marker], len(marker)
-    for t in dict.fromkeys([trad(name), name, "漫劇", *tags, "漫劇全集", CHANNEL]):
-        if t == "漫劇全集":
-            continue
+    for t in dict.fromkeys([trad(name), name, "漫劇", "短劇", "繁體中文漫劇", *tags, CHANNEL]):
         t = t.replace(",", " ").replace('"', "")
         if size + len(t) + 3 <= 450:
             out.append(t)
