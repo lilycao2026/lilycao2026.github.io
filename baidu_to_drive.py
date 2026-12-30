@@ -1,6 +1,6 @@
 """百度网盘文件夹 -> 按顺序拼好 -> Google Drive。在 Colab 里运行，不经过手机。"""
 import json, os, re, shutil, time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from pathlib import Path
 import requests
 import video_joiner as vj
@@ -232,7 +232,12 @@ def fetch(url, dest, size, http=requests, tries=8, stop=None):
         except (requests.RequestException, OSError) as e:
             # 不打印网址，里面带登录信息
             err = str(e) if type(e) is OSError else type(e).__name__
-        time.sleep(min(30, 2 ** n))
+        delay = min(30, 2 ** n)
+        if stop is not None:
+            if stop.wait(delay):
+                raise Stop("已停止下载")
+        else:
+            time.sleep(delay)
     raise Stop(f"{dest.name} 下载失败（{err}）。再运行一次会接着下")
 
 
@@ -244,7 +249,12 @@ def download(files, folder, show=lambda: True, stop=None):
     """show() 为假时不打印进度（后台下载用）；stop 是可以随时喊停的 Event。"""
     global lanes
     folder.mkdir(parents=True, exist_ok=True)
+    if show():
+        print("  正在获取百度下载链接…", flush=True)
     url, total = links(files), sum(f["size"] for f in files)
+    if show():
+        print("  下载链接已取得", flush=True)
+    stop = stop if stop is not None else __import__("threading").Event()
     lost = [f["server_filename"] for f in files if f["fs_id"] not in url]
     if lost:
         raise Stop(f"百度没给下载地址：{lost[:5]}")
@@ -261,18 +271,34 @@ def download(files, folder, show=lambda: True, stop=None):
         try:
             jobs = {ex.submit(fetch, url[f["fs_id"]], folder / f["server_filename"], f["size"], http,
                               3 if width > SAFE else 8, stop): f for f in todo}
-            for j in as_completed(jobs):
-                f = jobs[j]
-                try:
-                    j.result()
-                    sizes[f["fs_id"]] = f["size"]
-                except Stop as e:
-                    bad.append(str(e))
-                    again.append(f)
+            pending = set(jobs)
+            last_bytes, last_progress = -1, time.monotonic()
+            while pending:
+                done_jobs, pending = wait(pending, timeout=10, return_when=FIRST_COMPLETED)
+                for j in done_jobs:
+                    f = jobs[j]
+                    try:
+                        j.result()
+                        sizes[f["fs_id"]] = f["size"]
+                    except Stop as e:
+                        bad.append(str(e))
+                        again.append(f)
+                done = 0
+                for f in files:
+                    dest = folder / f["server_filename"]
+                    part = dest.with_name(dest.name + ".part")
+                    try:
+                        done += min(f["size"], dest.stat().st_size if dest.exists() else part.stat().st_size)
+                    except FileNotFoundError:
+                        pass
+                if done > last_bytes:
+                    last_bytes, last_progress = done, time.monotonic()
                 if show():
-                    done = sum(sizes.values())
                     print(f"\r  下载 {len(sizes)}/{len(files)}  {done / 1e6:.0f}/{total / 1e6:.0f} MB  "
                           f"{max(0, done - have) / 1e6 / max(1, time.time() - t0):.1f} MB/秒  ", end="", flush=True)
+                if pending and time.monotonic() - last_progress >= 300:
+                    stop.set()
+                    raise Stop("下载连续5分钟无字节进展，保留断点，暂缓本剧")
         finally:
             ex.shutdown(cancel_futures=True)
             http.close()
