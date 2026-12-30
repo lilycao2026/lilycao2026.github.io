@@ -529,7 +529,7 @@ class Pipeline:
 
     # ---------- 上传 ----------
     def subscribe_description(self, description, kids=False):
-        if self.subscription_brand != "taotao" or kids is not False:
+        if self.subscription_brand not in ("taotao", "bl") or kids is not False:
             return description
         if not getattr(self, "_subscription_channel", None):
             items = self.yt.get("channels", part="id", mine="true").get("items", [])
@@ -537,9 +537,14 @@ class Pipeline:
                 return description
             self._subscription_channel = items[0]["id"]
         link = "https://www.youtube.com/channel/" + self._subscription_channel + "?sub_confirmation=1"
+        messages = {"taotao": "喜歡追劇？免費訂閱桃桃漫劇，下次更新不怕找不到！",
+                    "bl": "Love BL dramas? Subscribe for more romance stories and never miss a new release!"}
+        legacy = "Subscribe to BL Romance Theatre for more Boys Love dramas and romance stories."
+        for message in (*messages.values(), legacy):
+            description = description.replace(message + "\n" + link + "\n\n", "")
         if link in description:
             return description
-        prefix = "喜歡追劇？免費訂閱桃桃漫劇，下次更新不怕找不到！\n" + link + "\n\n"
+        prefix = messages[self.subscription_brand] + "\n" + link + "\n\n"
         return prefix + description if len((prefix + description).encode()) <= meta.DESC_MAX_BYTES else description
 
     def sync_series(self):
