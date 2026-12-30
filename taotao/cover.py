@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 import warnings
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -18,6 +19,7 @@ BAD = re.compile(r"二维码|扫码|广告|群|公众号|微信|关注|qr|logo|�
 FONTS = ["/usr/share/fonts/opentype/noto/NotoSansCJK-Black.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"]
 
 
+@lru_cache(maxsize=64)
 def font(size):
     for f in FONTS:
         if Path(f).exists():
@@ -162,6 +164,7 @@ def _wrap(text, n):
 
 def fit_text(text, width, height, biggest=170, smallest=40):
     """选能放下的最大字号；太长放不下就截断。"""
+    text = text or '…'
     while True:
         best = None
         for n in range(1, 6):
@@ -174,6 +177,8 @@ def fit_text(text, width, height, biggest=170, smallest=40):
                     break
         if best:
             return best
+        if len(text) <= 2:
+            return [text], smallest
         text = text[:-2].rstrip("…") + "…"
 
 
@@ -222,7 +227,10 @@ def make(poster, name, info, out):
         # Fill the right panel with original artwork; no generated faces.
         panel_w = 610
         x = W - panel_w
-        fg = ImageOps.fit(im, (panel_w, H), Image.LANCZOS, centering=(.5, .28))
+        fg = ImageOps.contain(im, (panel_w, H), Image.LANCZOS)
+        panel = ImageOps.fit(im, (panel_w, H), Image.BILINEAR).filter(ImageFilter.GaussianBlur(24))
+        panel.paste(fg, ((panel_w - fg.width) // 2, (H - fg.height) // 2))
+        fg = panel
         mask = Image.new("L", (panel_w, 1))
         mask.putdata([min(255, int(i * 255 / 90)) for i in range(panel_w)])
         cv.paste(fg, (x, 0), mask.resize((panel_w, H)))
