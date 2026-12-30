@@ -78,7 +78,14 @@ class Ahead:
         if self.thread.is_alive():
             print("  这一部已经在后台做，接着做…", flush=True)
         self.loud.set()
-        self.thread.join()
+        deadline = time.monotonic() + 1800
+        while self.thread.is_alive():
+            self.thread.join(timeout=30)
+            if self.thread.is_alive():
+                print(f"  后台 {self.key} 仍在处理…", flush=True)
+            if time.monotonic() >= deadline and self.thread.is_alive():
+                self.stop.set()
+                raise SystemPause("后台任务等待超过30分钟，已请求停止；请重新运行")
 
 
 def stop_all(aheads):
@@ -90,7 +97,9 @@ def stop_all(aheads):
     vj.halt(True)
     try:
         for a in aheads:
-            a.thread.join()
+            a.thread.join(timeout=90)
+            if a.thread.is_alive():
+                raise SystemPause("后台任务未能安全停止，请重启运行环境，避免同时写入")
     finally:
         vj.halt(False)
 
@@ -130,7 +139,8 @@ class Pipeline:
         self.recover()
         self.sync_youtube()
         self.gate()
-        print(f"清单里一共 {len(titles)} 部")
+        missing = sum(bool(j.get("missing")) for j in self.store.jobs.values())
+        print(f"当前百度素材 {len(titles)} 部；历史已移走 {missing} 部（保留记录）", flush=True)
 
     def legacy(self):
         """以前用 upload.ipynb 传过的（已上传.json）按编号认领，不再重传。"""
@@ -341,12 +351,15 @@ class Pipeline:
         found, files = self.scan(j)
         total, print_ = sum(f["size"] for f in files), fingerprint(files)
         print(f"  {len(files)} 个视频，{total / 1e6:.0f} MB" + "".join(f"\n  ⚠ {n}" for n in j["notes"]))
+        print("  检查 Google Drive 配额…", flush=True)
         gdrive.ensure_room(self.store, self.drive, self.source, self.yt, int(total * 1.05))
+        print("  配额检查完成，准备下载", flush=True)
         self.store.update(j, "downloading", "开始下载")
         box, clips = self.work / j["key"], []
         dirs = places(files, box)
         out = box / f"{j['key']}.mp4"
         self._ahead_verified = {}
+        print("  检查后台预下载…", flush=True)
         ahead = self.settle(j["key"])
         if ahead and ahead[0] == print_ and out.is_file():
             print("  后台已经下载并拼好")
@@ -354,7 +367,9 @@ class Pipeline:
             self.look_ahead()
             return self.finished(j, out, ahead[1], print_, dirs)
         self.drop()
+        print("  检查本机临时空间…", flush=True)
         self.make_space(j["key"], total * 3)
+        print("  开始获取百度下载地址及下载", flush=True)
         verified = self._ahead_verified
         self._ahead_verified = {}
         download_seconds = check_seconds = 0.0
@@ -692,7 +707,7 @@ class Pipeline:
     # ---------- 整批 ----------
     def todo(self, jobs):
         def need(j):
-            if j.get("paused") or j.get("archived") or j["status"] in ("duplicate", "claim", "cleared", "public"):
+            if j.get("missing") or j.get("paused") or j.get("archived") or j["status"] in ("duplicate", "claim", "cleared", "public"):
                 return False
             if j["status"] == "review":
                 return not j.get("legacy") and not (j.get("thumb_set") and j.get("verified_at"))
@@ -753,13 +768,15 @@ class Pipeline:
             whole = text.strip().upper() in ("ALL", "全部")
             retry = text.strip().upper() in ("RETRY", "重试")
             jobs = self.store.select(text)
+            jobs = [j for j in jobs if not j.get("missing")]
+            print(f"当前选中 {len(jobs)} 部；已有上传记录 {sum(bool(j.get('video_id')) for j in jobs)} 部", flush=True)
             if whole or retry:
                 if any(j['key'] == '028' for j in jobs):
                     print('  跳过 028（暂缓处理；可单独指定 028 恢复）', flush=True)
                 jobs = [j for j in jobs if j['key'] != '028']
             if whole:
                 print("新版：根目录独立剧优先（按编号）", flush=True)
-                direct = [j for j in jobs if Path(j.get("path") or "").parent == Path(getattr(self, "source_root", "/我的资源/桃桃"))]
+                direct = [j for j in jobs if not j.get("missing") and Path(j.get("path") or "").parent == Path(getattr(self, "source_root", "/我的资源/桃桃"))]
                 for j in sorted(direct, key=lambda j: vj.natural_key(j["folder"])):
                     print(f"  独立剧 {j['key']} {j['folder']} | {j['status']} | {j.get('rights', '')}", flush=True)
                 print(f"独立剧共 {len(direct)} 部", flush=True)
