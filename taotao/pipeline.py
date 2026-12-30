@@ -390,7 +390,7 @@ class Pipeline:
 
     def finished(self, j, out, seconds, print_, dirs):
         """拼好的成品：检查上限，存 Drive，记进队列，删掉本机原片。"""
-        if not j.get('session') and not j.get('last_sent') and not j.get('kids'):
+        if os.getenv('TAOTAO_BURN_SUBSCRIBE') == '1' and not j.get('session') and not j.get('last_sent') and not j.get('kids'):
             seconds += subscribe.append(out, self.subscription_brand)
         info = vj.probe(out)
         if seconds > vj.YT_MAX_SECONDS or out.stat().st_size > vj.YT_MAX_BYTES:
@@ -528,11 +528,108 @@ class Pipeline:
                           poster_path=str(keep.relative_to(self.store.box)), thumb_set=False)
 
     # ---------- 上传 ----------
+    def subscribe_description(self, description, kids=False):
+        if self.subscription_brand != "taotao" or kids is not False:
+            return description
+        if not getattr(self, "_subscription_channel", None):
+            items = self.yt.get("channels", part="id", mine="true").get("items", [])
+            if len(items) != 1:
+                return description
+            self._subscription_channel = items[0]["id"]
+        link = "https://www.youtube.com/channel/" + self._subscription_channel + "?sub_confirmation=1"
+        if link in description:
+            return description
+        prefix = "喜歡追劇？免費訂閱桃桃漫劇，下次更新不怕找不到！\n" + link + "\n\n"
+        return prefix + description if len((prefix + description).encode()) <= meta.DESC_MAX_BYTES else description
+
+    def sync_series(self):
+        """Explicit maintenance: public, authorized, non-kids videos only; no video encoding."""
+        if self.subscription_brand != "taotao":
+            return
+        rows = self.store.rights()
+        jobs = [j for j in self.store.jobs.values() if j.get("video_id")
+                and self.store.allowed(rows.get(j["key"]))[0]]
+        videos = self.yt.videos(list(dict.fromkeys(j["video_id"] for j in jobs)))
+        groups = {}
+        eligible = {}
+        for j in jobs:
+            v = videos.get(j["video_id"], {})
+            status = v.get("status", {})
+            if status.get("privacyStatus") != "public" or status.get("uploadStatus") != "processed" or status.get("madeForKids") is not False:
+                continue
+            eligible[j["video_id"]] = v
+            m = re.fullmatch(r"(.+?)\s*第\s*([0-9一二三四五六七八九十兩]+)\s*季", meta.trad(j["name"]))
+            if m:
+                raw = m[2]
+                digits = dict(zip("一二三四五六七八九", range(1, 10)))
+                digits["兩"] = 2
+                if raw.isdigit():
+                    n = int(raw)
+                elif "十" in raw and raw.count("十") == 1:
+                    a, b = raw.split("十")
+                    n = (digits.get(a, 1) * 10 + digits.get(b, 0))
+                else:
+                    n = digits.get(raw, 0)
+                if n:
+                    groups.setdefault(m[1].strip(), {}).setdefault(n, []).append(j["video_id"])
+        def pages(resource, **params):
+            while True:
+                d = self.yt.get(resource, maxResults=50, **params)
+                yield from d.get("items", [])
+                if not d.get("nextPageToken"):
+                    break
+                params["pageToken"] = d["nextPageToken"]
+        playlists = list(pages("playlists", part="snippet,status", mine="true"))
+        links = {}
+        for name, seasons in sorted(groups.items()):
+            if len(seasons) < 2 or any(len(set(ids)) != 1 for ids in seasons.values()):
+                continue
+            ids = [seasons[n][0] for n in sorted(seasons)]
+            title = name + "｜全系列追劇"
+            marker = "桃桃漫劇自動系列：" + name
+            matches = [p for p in playlists if p["snippet"].get("description") == marker]
+            if len(matches) > 1:
+                continue
+            if matches:
+                pid = matches[0]["id"]
+                if matches[0].get("status", {}).get("privacyStatus") != "public":
+                    continue
+            else:
+                pid = self.yt.call("POST", "/youtube/v3/playlists", params={"part": "snippet,status"},
+                    json={"snippet": {"title": title, "description": marker}, "status": {"privacyStatus": "public"}}).json()["id"]
+            existing = list(pages("playlistItems", part="snippet", playlistId=pid))
+            for pos, vid in enumerate(ids):
+                found = next((p for p in existing if p["snippet"]["resourceId"].get("videoId") == vid), None)
+                snippet = {"playlistId": pid, "resourceId": {"kind": "youtube#video", "videoId": vid}, "position": pos}
+                if not found:
+                    self.yt.call("POST", "/youtube/v3/playlistItems", params={"part": "snippet"}, json={"snippet": snippet})
+                elif found["snippet"].get("position") != pos:
+                    self.yt.call("PUT", "/youtube/v3/playlistItems", params={"part": "snippet"}, json={"id": found["id"], "snippet": snippet})
+                lines = ["完整系列：https://www.youtube.com/playlist?list=" + pid]
+                if pos:
+                    lines.append("上一季：https://www.youtube.com/watch?v=" + ids[pos-1])
+                if pos+1 < len(ids):
+                    lines.append("下一季：https://www.youtube.com/watch?v=" + ids[pos+1])
+                links[vid] = "\n".join(lines)
+        for vid, v in eligible.items():
+            sn = v["snippet"]
+            old = sn.get("description", "")
+            desc = re.sub(r"\n\n【桃桃追劇導航】\n.*?\n【導航結束】", "", old, flags=re.S)
+            desc = self.subscribe_description(desc, False)
+            if vid in links:
+                desc += "\n\n【桃桃追劇導航】\n" + links[vid] + "\n【導航結束】"
+            if desc == old or len(desc.encode()) > meta.DESC_MAX_BYTES:
+                continue
+            body = {k: sn[k] for k in ("title", "categoryId", "tags", "defaultLanguage", "defaultAudioLanguage") if k in sn}
+            body["description"] = desc
+            self.yt.call("PUT", "/youtube/v3/videos", params={"part": "snippet"}, json={"id": vid, "snippet": body})
+        print("追劇導航同步完成；未更改影片公開狀態。")
+
     def upload(self, j, path):
         status = {"privacyStatus": "private"}
         if j["kids"] is not None:
             status["selfDeclaredMadeForKids"] = j["kids"]
-        body = {"snippet": {"title": j["title"], "description": j["description"], "tags": j["tags"],
+        body = {"snippet": {"title": j["title"], "description": self.subscribe_description(j["description"], j.get("kids")), "tags": j["tags"],
                             "categoryId": "1", "defaultLanguage": "zh-TW"},
                 "status": status}
         shown = [-1]
@@ -636,6 +733,9 @@ class Pipeline:
         out = {"done": [], "failed": [], "rights": [], "paused": None}
         self.store.data["pause"] = None
         try:
+            if text.strip().upper() == "GROWTH":
+                self.sync_series()
+                return out
             self.prepare()
             whole = text.strip().upper() in ("ALL", "全部")
             retry = text.strip().upper() in ("RETRY", "重试")
