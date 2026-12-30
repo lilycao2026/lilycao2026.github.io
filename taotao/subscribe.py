@@ -12,9 +12,17 @@ INTERVAL = 900
 DURATION = 5
 
 def append(path, brand):
+    try:
+        return _append(path, brand)
+    except (subprocess.SubprocessError, OSError, RuntimeError, ValueError, KeyError, StopIteration) as e:
+        print(f'  订阅提醒未完成（{type(e).__name__}），保留原视频继续上传', flush=True)
+        return 0
+
+
+def _append(path, brand):
     path = Path(path)
     def run(args):
-        return subprocess.run(args, capture_output=True, check=True).stdout
+        return subprocess.run(args, capture_output=True, check=True, timeout=600).stdout
     def probe(p):
         return json.loads(run(["ffprobe","-v","error","-show_streams","-show_format","-of","json",str(p)]))
     src = probe(path)
@@ -43,14 +51,12 @@ def append(path, brand):
         base=["ffmpeg","-v","error","-y","-i",str(path),"-i",str(png),"-filter_complex",filt,
               "-map","[v]","-map","0:a?","-map_metadata","-1","-map_chapters","-1"]
         for enc in (["-c:v","h264_nvenc","-preset","p4","-cq","20","-b:v","0"],
-                    ["-c:v","libx264","-preset","veryfast","-crf","20"]):
+                    ):
             try:
                 run(base+enc+["-pix_fmt","yuv420p","-c:a","copy","-movflags","+faststart",str(out)])
                 break
             except subprocess.CalledProcessError as e:
-                if enc[1]=="libx264":
-                    raise RuntimeError("Subscription overlay failed: "+e.stderr.decode(errors="replace")[-1000:]) from e
-                print("  GPU订阅叠加不可用，改用CPU",flush=True)
+                raise RuntimeError("GPU subscription overlay unavailable") from e
         actual=float(probe(out)["format"]["duration"])
         if abs(actual-duration)>0.5:
             raise RuntimeError("Subscription overlay changed video duration")
