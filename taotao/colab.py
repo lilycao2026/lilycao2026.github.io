@@ -99,7 +99,9 @@ def start(which="ALL", premium=False):
     acquired = False
     try:
         mount()
-        fonts()
+        growth = which.strip().upper() == 'GROWTH'
+        if not growth:
+            fonts()
         store = Store(BOX)
         owner_file = Path("/content/.taotao-owner")  # 同一台 Colab 重新点运行，不用等锁过期
         if not owner_file.exists():
@@ -116,10 +118,11 @@ def start(which="ALL", premium=False):
         if channel != CHANNEL_LABEL:
             raise SystemPause(f"YouTube 频道不匹配：{channel}，预期 {CHANNEL_LABEL}；未上传任何视频")
         print("YouTube 频道：", channel)
-        try:
-            b.login()
-        except b.Stop as e:
-            raise SystemPause(str(e)) from None
+        if not growth:
+            try:
+                b.login()
+            except b.Stop as e:
+                raise SystemPause(str(e)) from None
         p = Pipeline(store, BaiduSource(b), yt, drive, WORK_DIR, premium, ask_ai if premium else None)
         p.channel = channel
         out = p.run(which)
