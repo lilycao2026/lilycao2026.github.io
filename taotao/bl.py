@@ -82,7 +82,7 @@ def configure():
                 name = "TEST - " + j["key"]
                 print("待人工优化英文标题，继续 Private 上传", flush=True)
             print("英文标题: " + name, flush=True)
-            ai = bool(re.search(r"\bAI\b", j.get("folder", ""), re.I))
+            ai = bool(re.search(r"(?<![A-Za-z])AI(?![A-Za-z])", j.get("folder", ""), re.I))
             label = "AI BL Drama" if ai else "BL Drama"
             complete = j.get("finished") is True
             pending = name.startswith("TEST - ")
