@@ -183,7 +183,7 @@ def _text(im, xy, lines, size, center=False, fill=(255, 226, 64)):
     for n, l in enumerate(lines):
         x = xy[0] - (f.getlength(l) / 2 if center else 0)
         d.text((x + edge * .8, y + edge * .8), l, font=f, fill=(0, 0, 0), stroke_width=edge + 2, stroke_fill=(0, 0, 0))
-        d.text((x, y), l, font=f, fill=fill if n % 2 == 0 else (255, 255, 255), stroke_width=edge, stroke_fill=(25, 8, 8))
+        d.text((x, y), l, font=f, fill=fill, stroke_width=edge, stroke_fill=(25, 8, 8))
         y += int(size * 1.18)
     return y
 
@@ -201,7 +201,13 @@ def make(poster, name, info, out):
     if im is None:
         raise ItemError("海报打不开")
     title, mark = meta.trad(name), meta.span(info)
+    season_match = re.search(r"第\s*[0-9０-９一二三四五六七八九十百兩]+\s*季$", title)
+    season = season_match.group().replace(" ", "") if season_match else ""
+    if season:
+        title = title[:season_match.start()].rstrip() or title
     if im.width / im.height >= 1.5:
+        if season:
+            title += " " + season
         cv = ImageOps.fit(im, (W, H), Image.LANCZOS, centering=(.5, .3))
         shade = Image.new("L", (1, H))
         shade.putdata([int(max(0, (y - H * .5) / (H * .5)) ** .8 * 215) for y in range(H)])
@@ -213,20 +219,26 @@ def make(poster, name, info, out):
     else:
         cv = ImageOps.fit(im, (W, H), Image.BILINEAR, centering=(.5, .25)).filter(ImageFilter.GaussianBlur(32))
         cv = Image.blend(cv, Image.new("RGB", (W, H), (14, 8, 22)), .48)
-        fg = ImageOps.contain(im, (640, H - 32), Image.LANCZOS)
-        x = W - fg.width - 28
-        box = (x - 5, (H - fg.height) // 2 - 5, x + fg.width + 5, (H + fg.height) // 2 + 5)
-        glow = Image.new("L", (W, H))
-        ImageDraw.Draw(glow).rectangle((box[0] - 8, box[1] - 8, box[2] + 8, box[3] + 8), fill=200)
-        cv.paste((0, 0, 0), mask=glow.filter(ImageFilter.GaussianBlur(18)))
-        ImageDraw.Draw(cv).rectangle(box, fill=(255, 255, 255))
-        cv.paste(fg, (x, (H - fg.height) // 2))
-        room = x - 80
-        lines, size = fit_text(title, room, 500 if mark else 600, 230)
-        tall = int(len(lines) * size * 1.18) + (100 if mark else 0)
-        y = _text(cv, (44, (H - tall) // 2), lines, size)
+        # Fill the right panel with original artwork; no generated faces.
+        panel_w = 610
+        x = W - panel_w
+        fg = ImageOps.fit(im, (panel_w, H), Image.LANCZOS, centering=(.5, .28))
+        mask = Image.new("L", (panel_w, 1))
+        mask.putdata([min(255, int(i * 255 / 90)) for i in range(panel_w)])
+        cv.paste(fg, (x, 0), mask.resize((panel_w, H)))
+        shade = Image.new("L", (W, 1))
+        shade.putdata([int(155 * max(0, min(1, (x + 90 - i) / 150))) for i in range(W)])
+        cv.paste((10, 8, 12), mask=shade.resize((W, H)))
+        room = x - 82
+        season_size = 72
+        reserve = (96 if season else 0) + (100 if mark else 0)
+        lines, size = fit_text(title, room, 600 - reserve, 230)
+        tall = int(len(lines) * size * 1.18) + reserve
+        y = _text(cv, (44, max(24, (H - tall) // 2 - 12)), lines, size)
+        if season:
+            y = _text(cv, (44, y + 6), [season], season_size, fill=(255, 255, 255))
         if mark:
-            _badge(cv, 46, y + 18, mark)
+            _badge(cv, 46, y + 14, mark)
     for q in range(92, 40, -6):
         buf = io.BytesIO()
         cv.save(buf, "JPEG", quality=q, optimize=True, subsampling=0)
