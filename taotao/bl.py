@@ -95,8 +95,6 @@ def configure():
                 blocks.append(synopsis)
             if complete:
                 blocks.append("Enjoy the complete story in one video.")
-            blocks.append("Subscribe to BL Romance Theatre for more Boys Love dramas and romance stories.\n"
-                          "https://www.youtube.com/channel/UCWv9jmwAqd9ULUi2IV3sPvQ?sub_confirmation=1")
             blocks.append(("#AIBL " if ai else "") + "#BLDrama #BoysLove")
             if pending:
                 blocks.append("Private staging; review English title and synopsis before publication.")
