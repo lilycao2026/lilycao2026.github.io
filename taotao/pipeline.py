@@ -555,9 +555,11 @@ class Pipeline:
         for j in jobs:
             v = videos.get(j["video_id"], {})
             status = v.get("status", {})
-            if status.get("privacyStatus") != "public" or status.get("uploadStatus") != "processed" or status.get("madeForKids") is not False:
+            if status.get("privacyStatus") not in ("public", "private") or status.get("uploadStatus") != "processed" or status.get("madeForKids") is not False:
                 continue
             eligible[j["video_id"]] = v
+            if status.get("privacyStatus") != "public":
+                continue
             m = re.fullmatch(r"(.+?)\s*第\s*([0-9一二三四五六七八九十兩]+)\s*季", meta.trad(j["name"]))
             if m:
                 raw = m[2]
@@ -579,7 +581,7 @@ class Pipeline:
                 if not d.get("nextPageToken"):
                     break
                 params["pageToken"] = d["nextPageToken"]
-        playlists = list(pages("playlists", part="snippet,status", mine="true"))
+        playlists = list(pages("playlists", part="snippet,status", mine="true")) if any(len(g) >= 2 for g in groups.values()) else []
         links = {}
         for name, seasons in sorted(groups.items()):
             if len(seasons) < 2 or any(len(set(ids)) != 1 for ids in seasons.values()):
@@ -611,6 +613,7 @@ class Pipeline:
                 if pos+1 < len(ids):
                     lines.append("下一季：https://www.youtube.com/watch?v=" + ids[pos+1])
                 links[vid] = "\n".join(lines)
+        changed = 0
         for vid, v in eligible.items():
             sn = v["snippet"]
             old = sn.get("description", "")
@@ -623,13 +626,17 @@ class Pipeline:
             body = {k: sn[k] for k in ("title", "categoryId", "tags", "defaultLanguage", "defaultAudioLanguage") if k in sn}
             body["description"] = desc
             self.yt.call("PUT", "/youtube/v3/videos", params={"part": "snippet"}, json={"id": vid, "snippet": body})
-        print("追劇導航同步完成；未更改影片公開狀態。")
+            changed += 1
+        print(f"追劇導航同步完成：符合條件 {len(eligible)} 部，更新 {changed} 部；未更改影片公開狀態。")
 
     def upload(self, j, path):
         status = {"privacyStatus": "private"}
         if j["kids"] is not None:
             status["selfDeclaredMadeForKids"] = j["kids"]
-        body = {"snippet": {"title": j["title"], "description": self.subscribe_description(j["description"], j.get("kids")), "tags": j["tags"],
+        description = j["description"]
+        if not j.get("session"):
+            description = self.subscribe_description(description, j.get("kids"))
+        body = {"snippet": {"title": j["title"], "description": description, "tags": j["tags"],
                             "categoryId": "1", "defaultLanguage": "zh-TW"},
                 "status": status}
         shown = [-1]
@@ -735,6 +742,7 @@ class Pipeline:
         try:
             if text.strip().upper() == "GROWTH":
                 self.sync_series()
+                self.store.save()
                 return out
             self.prepare()
             whole = text.strip().upper() in ("ALL", "全部")
